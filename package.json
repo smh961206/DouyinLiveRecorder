@@ -1,0 +1,11 @@
+{
+  "name": "douyin-live-recorder-mindmap-renderer",
+  "private": true,
+  "description": "Local Markdown-to-PNG rendering with mdimg and mind maps with Markmap",
+  "dependencies": {
+    "@markmap/cli": "^1.1.0",
+    "@napi-rs/canvas": "^0.1.80",
+    "mdimg": "^2.2.1",
+    "puppeteer": "^25.0.0"
+  }
+}
