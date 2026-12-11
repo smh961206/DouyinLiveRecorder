@@ -1015,3 +1015,76 @@ def test_error_page_disguised_as_video_uses_fallback(tmp_path, monkeypatch):
     assert download_video_post(url, tmp_path, play_urls=["https://v.douyinvod.com/video.mp4"]).read_bytes() == b"valid fallback"
     assert fallback == [url]
     assert not (tmp_path / "投稿视频.mp4.part").exists()
+
+
+def test_failed_post_stops_automatic_retries_after_three_attempts(tmp_path, monkeypatch):
+    monitor = DouyinUpdateMonitor(
+        url_config_path=str(tmp_path / "URL_config.ini"), output_root=str(tmp_path / "out"),
+        interval_seconds=30, asr_model="small", language="zh", hotwords=[],
+        api_key="", api_base_url="", api_model="")
+    post_id = "7651234567891"
+    item = {
+        "aweme_id": post_id,
+        "create_time": monitor.cutoff + 1,
+        "desc": "失败作品",
+        "_kind": "video",
+        "video": {"play_addr": {"url_list": []}},
+    }
+
+    class DownloadError(RuntimeError):
+        pass
+
+    monkeypatch.setattr(
+        monitor, "_process_video",
+        lambda *args: (_ for _ in ()).throw(DownloadError(
+            "request failed https://signed.example/video?token=secret; sessionid=secret")),
+    )
+    for _ in range(3):
+        monitor._process("uid", "李大霄", item)
+
+    retry = monitor.state["__post_retries__"]["uid"][post_id]
+    folder = next((tmp_path / "out" / "李大霄").iterdir())
+    status = (folder / "处理状态.md").read_text(encoding="utf-8")
+    assert retry["attempts"] == 3
+    assert retry["status"] == "terminal"
+    assert "自动重试已停止" in status
+    assert "<媒体地址>" in status
+    assert "secret" not in status
+
+
+def test_douyin_scan_respects_retry_delay_and_terminal_state(tmp_path, monkeypatch):
+    monitor = DouyinUpdateMonitor(
+        url_config_path=str(tmp_path / "URL_config.ini"), output_root=str(tmp_path / "out"),
+        interval_seconds=30, asr_model="small", language="zh", hotwords=[],
+        api_key="", api_base_url="", api_model="")
+    post_id = "7651234567891"
+    item = {
+        "aweme_id": post_id,
+        "create_time": monitor.cutoff + 1,
+        "_kind": "video",
+        "video": {"play_addr": {"url_list": []}},
+    }
+    monitor.state["__baseline__"] = {"uid": []}
+    monitor.state["__post_retries__"] = {
+        "uid": {
+            post_id: {
+                "attempts": 1,
+                "status": "waiting",
+                "next_retry_at": 10**12,
+            }
+        }
+    }
+    jobs = []
+    monkeypatch.setattr("src.douyin_updates.fetch_profile_posts", lambda *_: [item])
+    monkeypatch.setattr(monitor.pool, "submit", lambda *args: jobs.append(args[0]))
+
+    monitor._scan_creator(None, "uid", "李大霄")
+    assert jobs == []
+
+    monitor.state["__post_retries__"]["uid"][post_id]["next_retry_at"] = 0
+    monitor._scan_creator(None, "uid", "李大霄")
+    assert jobs == [("uid", post_id)]
+
+    monitor.state["__post_retries__"]["uid"][post_id]["status"] = "terminal"
+    monitor._scan_creator(None, "uid", "李大霄")
+    assert jobs == [("uid", post_id)]

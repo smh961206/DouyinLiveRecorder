@@ -104,6 +104,20 @@ def test_strict_mindmap_rejects_scaffolding_and_missing_branches():
     assert branches[0]['name'] == '外围市场'
 
 
+def test_summary_response_accepts_wrapping_text_and_code_fence():
+    content = ('下面是结果：\n```json\n' + json.dumps({
+        'summary_md': '主播谈外围市场。',
+        'mindmap': {'title': '外围市场', 'branches': [{'name': '市场下跌'}]},
+    }, ensure_ascii=False) + '\n```')
+    payload = {'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]}
+
+    summary, title, branches = decode_summary_response(payload, '主题提要')
+
+    assert summary == '主播谈外围市场。'
+    assert title == '外围市场'
+    assert branches[0]['name'] == '市场下跌'
+
+
 def test_project_mindmap_fallback_uses_topics_instead_of_report_sections():
     summary = ('# 内容总结\n\n## 一分钟速览\n- 外围下跌。\n'
                '## 主要内容\n### 外围市场\n主播谈市场下跌与避险【逐字稿 00:01:00】。\n'
@@ -154,6 +168,38 @@ def test_strict_project_request_retries_missing_map_instead_of_using_heading_fal
         _enrich=False, _require_mindmap=True)
     assert len(calls) == 2
     assert title == '市场波动与避险'
+    assert branches[0]['name'] == '外围市场'
+    assert helper.errors == []
+
+
+def test_strict_project_request_uses_local_map_after_last_model_attempt(monkeypatch):
+    calls = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+                'summary_md': '## 外围市场\n主播谈市场下跌和避险。',
+                'mindmap': {'title': '市场', 'branches': []},
+            }, ensure_ascii=False)}}]}
+
+    monkeypatch.setattr('src.live_transcription.httpx.post',
+                        lambda *args, **kwargs: calls.append(kwargs['json']) or Response())
+    helper = LiveTranscriber.__new__(LiveTranscriber)
+    helper.anchor_name = 'censensr'
+    helper.api_key = 'test'
+    helper.api_base_url = 'https://example.invalid'
+    helper.api_model = 'test'
+    helper.errors = []
+
+    _, title, branches = helper._request_summary_and_mindmap(
+        '提炼市场观点', '导图主题提要', source_text='主播谈市场下跌和避险。',
+        _enrich=False, _require_mindmap=True)
+
+    assert len(calls) == 2
+    assert title == '导图主题提要'
     assert branches[0]['name'] == '外围市场'
     assert helper.errors == []
 

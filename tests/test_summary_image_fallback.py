@@ -1,5 +1,6 @@
 """Browser launch failure still produces a readable summary image."""
 
+from pathlib import Path
 from types import SimpleNamespace
 import time
 
@@ -77,9 +78,11 @@ def test_markmap_still_runs_during_markdown_browser_cooldown(tmp_path, monkeypat
     monkeypatch.setattr(live_transcription, '_browser_render_retry_after', time.monotonic() + 600)
     monkeypatch.setattr(live_transcription, '_ensure_markmap_cli', lambda: tmp_path / 'markmap-cli.js')
     calls = []
+    markdown_inputs = []
 
     def render(args, **kwargs):
         calls.append(args)
+        markdown_inputs.append(Path(args[2]).read_text(encoding='utf-8'))
         destination.write_bytes(b'PNG')
         return SimpleNamespace(returncode=0, stderr='', stdout='')
 
@@ -88,3 +91,4 @@ def test_markmap_still_runs_during_markdown_browser_cooldown(tmp_path, monkeypat
         destination, '直播主题', [{'name': '市场观点', 'children': [{'name': '投资纪律'}]}])
     assert destination.read_bytes() == b'PNG'
     assert len(calls) == 1
+    assert 'wrapWidth: 320' in markdown_inputs[0]

@@ -8,7 +8,7 @@ class NotificationDispatcher:
         self.publishers = []
 
     def enqueue(self, title: str, text: str = '', images=(), *, files=(), on_result=None,
-                on_queued=None) -> int:
+                on_queued=None, idempotency_key: str | None = None) -> int:
         assets = tuple(images)
         documents = tuple(files)
         accepted = 0
@@ -17,6 +17,8 @@ class NotificationDispatcher:
                 continue
             try:
                 extra = {'on_result': on_result} if on_result and getattr(publisher, 'supports_result_callback', False) else {}
+                if idempotency_key and getattr(publisher, 'supports_idempotency_key', False):
+                    extra['idempotency_key'] = idempotency_key
                 if getattr(publisher, 'supports_files', False) is True:
                     result = publisher.enqueue(title, text, assets, files=documents, **extra)
                 else:

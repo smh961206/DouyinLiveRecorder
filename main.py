@@ -24,6 +24,7 @@ import random
 import uuid
 import json
 import hashlib
+from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 from pathlib import Path
 import urllib.request
@@ -37,13 +38,17 @@ from src.live_transcription import LiveTranscriber, start_live_transcription
 from src.bilibili_updates import BilibiliUpdateMonitor
 from src.douyin_updates import DouyinUpdateMonitor, douyin_profile_id
 from src.bilibili_network import select_bilibili_proxy
-from src.recording_files import is_mp4_conversion_source, recorded_ts_segments
+from src.recording_files import (
+    is_mp4_conversion_source,
+    recorded_ts_segments,
+    recording_retry_delay,
+)
 from src.bilibili_publisher import BilibiliDynamicPublisher
 from src.notification_dispatcher import NotificationDispatcher, configure_notification_routes
 from src.wechat_publisher import WeChatPublisher
 from src.etf_share_report import ETFShareMonitor
 from src.dashboard_state import publish_runtime_state, publish_dashboard_event
-from src.asr_backend import resolve_asr_models
+from src.asr_backend import configure_vad_settings, resolve_asr_models
 from src.utils import logger
 from src import utils
 from msg_push import (
@@ -98,6 +103,12 @@ script_path = os.path.split(os.path.realpath(sys.argv[0]))[0]
 config_file = f'{script_path}/config/config.ini'
 
 
+@dataclass(frozen=True)
+class RecordingExit:
+    intentional_stop: bool
+    return_code: int
+
+
 def dashboard_event(record_name: str, stage: str, status: str, message: str,
                     *, folder: str | None = None, room_id: str | None = None,
                     channel: str = '', task_id: str = '') -> None:
@@ -116,6 +127,10 @@ def dashboard_event(record_name: str, stage: str, status: str, message: str,
 def dashboard_notify(record_name: str, folder: str, room_id: str, result: dict) -> None:
     accepted = notification_dispatcher.enqueue(result['title'], result['text'], result['images'],
                                                files=result.get('files', ()),
+                                               idempotency_key=(
+                                                   f'dashboard:{room_id}:'
+                                                   f'{result.get("text") or result["title"]}'
+                                               ),
                                                on_result=lambda status, message: dashboard_event(
                                                    record_name, '推送', status, message,
                                                    folder=folder, room_id=room_id, channel='B站'),
@@ -541,7 +556,7 @@ def direct_download_stream(source_url: str, save_path: str, record_name: str, li
 
 
 def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, save_type: str,
-                     script_command: str | None = None) -> bool:
+                     script_command: str | None = None) -> RecordingExit:
     save_file_path = ffmpeg_command[-1]
     process = subprocess.Popen(
         ffmpeg_command, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, startupinfo=get_startup_info(os_type)
@@ -569,7 +584,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
                 process.send_signal(signal.SIGINT)
             process.wait()
             finish_live_transcription(record_name)
-            return True
+            return RecordingExit(True, int(process.returncode or 0))
         time.sleep(1)
 
     return_code = process.returncode
@@ -614,7 +629,7 @@ def check_subprocess(record_name: str, record_url: str, ffmpeg_command: list, sa
     recording_session_paths.pop(record_name, None)
     recording.discard(record_name)
     recording_room_ids.pop(record_name, None)
-    return False
+    return RecordingExit(False, int(return_code or 0))
 
 
 def clean_name(input_text):
@@ -770,10 +785,19 @@ def select_source_url(link, stream_info):
 
 def start_record(url_data: tuple, count_variable: int = -1) -> None:
     global error_count
+    record_finished = False
+    live_retry_delay = 0
+
+    def apply_recording_exit(result: RecordingExit) -> bool:
+        nonlocal record_finished, live_retry_delay
+        record_finished = result.return_code == 0
+        live_retry_delay = recording_retry_delay(result.return_code, delay_default)
+        return result.intentional_stop
 
     while True:
         try:
             record_finished = False
+            live_retry_delay = 0
             run_once = False
             start_pushed = False
             new_record_url = ''
@@ -1578,14 +1602,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                                 ]
 
                                         ffmpeg_command.extend(command)
-                                        comment_end = check_subprocess(
+                                        recording_exit = check_subprocess(
                                             record_name,
                                             record_url,
                                             ffmpeg_command,
                                             record_save_type,
                                             custom_script
                                         )
-                                        if comment_end:
+                                        if apply_recording_exit(recording_exit):
                                             return
 
                                     except subprocess.CalledProcessError as e:
@@ -1681,14 +1705,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             ]
                                         ffmpeg_command.extend(command)
 
-                                        comment_end = check_subprocess(
+                                        recording_exit = check_subprocess(
                                             record_name,
                                             record_url,
                                             ffmpeg_command,
                                             record_save_type,
                                             custom_script
                                         )
-                                        if comment_end:
+                                        if apply_recording_exit(recording_exit):
                                             return
 
                                     except subprocess.CalledProcessError as e:
@@ -1756,14 +1780,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             ]
                                         ffmpeg_command.extend(command)
 
-                                        comment_end = check_subprocess(
+                                        recording_exit = check_subprocess(
                                             record_name,
                                             record_url,
                                             ffmpeg_command,
                                             record_save_type,
                                             custom_script
                                         )
-                                        if comment_end:
+                                        if apply_recording_exit(recording_exit):
                                             return
 
                                     except subprocess.CalledProcessError as e:
@@ -1804,14 +1828,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             ]
 
                                         ffmpeg_command.extend(command)
-                                        comment_end = check_subprocess(
+                                        recording_exit = check_subprocess(
                                             record_name,
                                             record_url,
                                             ffmpeg_command,
                                             record_save_type,
                                             custom_script
                                         )
-                                        if comment_end:
+                                        if apply_recording_exit(recording_exit):
                                             return
 
                                     except subprocess.CalledProcessError as e:
@@ -1841,14 +1865,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             ]
 
                                             ffmpeg_command.extend(command)
-                                            comment_end = check_subprocess(
+                                            recording_exit = check_subprocess(
                                                 record_name,
                                                 record_url,
                                                 ffmpeg_command,
                                                 record_save_type,
                                                 custom_script
                                             )
-                                            if comment_end:
+                                            if apply_recording_exit(recording_exit):
                                                 if converts_to_mp4:
                                                     for path in recorded_ts_segments(save_file_path):
                                                         threading.Thread(
@@ -1879,14 +1903,14 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             ]
 
                                             ffmpeg_command.extend(command)
-                                            comment_end = check_subprocess(
+                                            recording_exit = check_subprocess(
                                                 record_name,
                                                 record_url,
                                                 ffmpeg_command,
                                                 record_save_type,
                                                 custom_script
                                             )
-                                            if comment_end:
+                                            if apply_recording_exit(recording_exit):
                                                 threading.Thread(
                                                     target=converts_mp4, args=(save_file_path, delete_origin_file)
                                                 ).start()
@@ -1917,6 +1941,8 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
 
                 # 这里是.如果录制结束后,循环时间会暂时变成30s后检测一遍. 这样一定程度上防止主播卡顿造成少录
                 # 当30秒过后检测一遍后. 会回归正常设置的循环秒数
+                if live_retry_delay:
+                    x = max(x, live_retry_delay)
                 if record_finished:
                     count_time_end = time.time() - count_time
                     if count_time_end < 60:
@@ -2151,6 +2177,18 @@ while True:
     live_asr_model, live_asr_refine_model = resolve_asr_models(
         read_config_value(config, '直播转写总结', '语音识别模型', 'auto'),
         read_config_value(config, '直播转写总结', '分段复核模型', 'auto'),
+    )
+    configure_vad_settings(
+        threshold=float(read_config_value(
+            config, '直播转写总结', '语音活动检测阈值', 0.5)),
+        min_speech_duration_ms=int(read_config_value(
+            config, '直播转写总结', '最短语音片段毫秒', 250)),
+        max_speech_duration_s=float(read_config_value(
+            config, '直播转写总结', '最长语音片段秒', 30)),
+        min_silence_duration_ms=int(read_config_value(
+            config, '直播转写总结', '语音最小静音间隔毫秒', 1000)),
+        speech_pad_ms=int(read_config_value(
+            config, '直播转写总结', '语音片段前后补白毫秒', 200)),
     )
     live_asr_language = read_config_value(config, '直播转写总结', '语音识别语言(zh留空自动)', 'zh')
     live_asr_hotwords = [

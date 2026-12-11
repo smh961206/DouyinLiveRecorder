@@ -174,8 +174,10 @@ class ExchangeShares:
         return price
 
 
-def report_text(current_day, previous_day, current, previous, closes, *, preliminary=False, correction=False) -> str:
-    label = '更正' if correction else '晚间初值·次晨复核' if preliminary else '正式'
+def report_text(current_day, previous_day, current, previous, closes, *, preliminary=False,
+                correction=False, reviewed=False) -> str:
+    label = ('更正' if correction else '晚间初值·次晨复核' if preliminary else
+             '次晨复核·无修订' if reviewed else '正式')
     total_shares, share_change, market_value, money_change = report_totals(current, previous, closes)
     lines = [f'主流宽基ETF份额日报｜{current_day:%Y-%m-%d}｜{label}',
              f'与 {previous_day:%Y-%m-%d} 清算份额比较；共 {len(CODES)} 只固定样本。',
@@ -202,8 +204,9 @@ def report_totals(current, previous, closes) -> tuple[Decimal, Decimal, Decimal,
 
 
 def report_markdown(current_day, previous_day, current, previous, closes, *, preliminary=False,
-                    correction=False) -> str:
-    label = '更正数据' if correction else '晚间初值 · 次晨复核' if preliminary else '已复核'
+                    correction=False, reviewed=False) -> str:
+    label = ('更正数据' if correction else '晚间初值 · 次晨复核' if preliminary else
+             '次晨复核 · 数据无修订' if reviewed else '已复核')
     total_shares, share_change, market_value, money_change = report_totals(current, previous, closes)
     lines = [
         '# 主流宽基 ETF 份额日报',
@@ -254,13 +257,13 @@ def report_markdown(current_day, previous_day, current, previous, closes, *, pre
 
 
 def render_report(path: Path, current_day, previous_day, current, previous, closes, *, preliminary=False,
-                  correction=False) -> None:
+                  correction=False, reviewed=False) -> None:
     """Save the report as Markdown and render its PNG through the project renderer."""
     markdown_path = path.with_suffix('.md')
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
     markdown_path.write_text(
         report_markdown(current_day, previous_day, current, previous, closes,
-                        preliminary=preliminary, correction=correction) + '\n',
+                        preliminary=preliminary, correction=correction, reviewed=reviewed) + '\n',
         encoding='utf-8',
     )
     from src.live_transcription import LiveTranscriber
@@ -333,13 +336,19 @@ class ETFShareMonitor:
         all_queued = all(p.channel_name in state.get('channels', []) for p in enabled)
         review_due = state.get('preliminary') and now >= dt.datetime.combine(
             dt.date.fromisoformat(state['date']) + dt.timedelta(days=1), dt.time(8, 45), TZ)
-        if all_queued and state.get('preliminary') and not review_due:
+        legacy_review_missing = bool(
+            all_queued and state.get('date') == (today - dt.timedelta(days=1)).isoformat()
+            and state.get('preliminary') is False and state.get('checked_on') == today.isoformat()
+            and 'review' not in state and not state.get('correction')
+        )
+        review_pending = bool(review_due or legacy_review_missing)
+        if all_queued and state.get('preliminary') and not review_pending:
             return False
-        if (all_queued and not review_due and
+        if (all_queued and not review_pending and
                 (state.get('date') == today.isoformat() or
                  state.get('checked_on') == today.isoformat())):
             return False
-        if (all_queued and not state.get('preliminary') and now.hour < 23
+        if (all_queued and not review_pending and not state.get('preliminary') and now.hour < 23
                 and state.get('date') == (today - dt.timedelta(days=1)).isoformat()):
             # 昨日已完成且已复核，在本交易日晚间新份额披露前无需重复抓取。
             return False
@@ -355,7 +364,7 @@ class ETFShareMonitor:
             return False
         key = day.isoformat()
         preliminary = now < dt.datetime.combine(day + dt.timedelta(days=1), dt.time(8, 45), TZ)
-        if state.get('date') == key and all_queued and not review_due:
+        if state.get('date') == key and all_queued and not review_pending:
             return False
         if state.get('date') != key:
             state = {'date': key, 'channels': []}
@@ -366,34 +375,38 @@ class ETFShareMonitor:
             'previous': {code: str(value) for code, value in sorted(previous.items())},
             'closes': {code: str(value) for code, value in sorted(closes.items())},
         }, sort_keys=True).encode()).hexdigest()
-        correction = (review_due and state.get('date') == key and
-                      state.get('fingerprint') != fingerprint)
-        if review_due and not correction and all_queued:
-            state['preliminary'] = False
-            state['checked_on'] = today.isoformat()
-            with self.state_lock:
-                self._save_state(state_path, state)
-            self._health(now, '已复核', f'{key} 数据没有修订，无需再次推送')
-            return False
-        if correction:
-            state = {'date': key, 'channels': [], 'correction': True}
+        reviewing = bool(review_pending and state.get('date') == key and all_queued)
+        correction = reviewing and state.get('fingerprint') != fingerprint
+        reviewed = reviewing and not correction
+        if reviewing:
+            # 次晨复核是一次独立推送，无论是否修订都建立新渠道队列。
+            state = {'date': key, 'channels': []}
+            if correction:
+                state['correction'] = True
+            else:
+                state['review'] = 'unchanged'
         state.update(fingerprint=fingerprint, preliminary=preliminary)
-        if correction:
+        if not reviewing and not preliminary and 'review' not in state:
+            state['review'] = 'direct-final'
+        if reviewing:
             with self.state_lock:
                 self._save_state(state_path, state)
         missing = [p for p in enabled if p.channel_name not in state['channels']]
         if not missing:
             return False
         self.directory.mkdir(parents=True, exist_ok=True)
-        edition = 'correction' if correction or state.get('correction') else 'preliminary' if preliminary else 'final'
+        edition = ('correction' if correction or state.get('correction') else
+                   'preliminary' if preliminary else 'final')
         image_path = self.directory / f'{key}-{edition}.png'
         data_path = self.directory / f'{key}-{edition}.json'
         render_report(image_path, day, previous_day, current, previous, closes,
-                      preliminary=preliminary, correction=correction or state.get('correction', False))
+                      preliminary=preliminary, correction=correction or state.get('correction', False),
+                      reviewed=reviewed)
         total_shares, share_change, market_value, money_change = report_totals(current, previous, closes)
         data = {'date': key, 'previous_date': previous_day.isoformat(), 'unit': '万份',
                 'close_price': {code: str(value) for code, value in closes.items()},
                 'preliminary': preliminary, 'correction': correction or state.get('correction', False),
+                'reviewed': reviewed,
                 'summary': {'total_shares_100m': str(total_shares),
                             'share_change_100m': str(share_change),
                             'market_value_estimate_100m_yuan': str(market_value),
@@ -402,7 +415,8 @@ class ETFShareMonitor:
                 'previous': {code: str(value) for code, value in previous.items()}}
         data_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         message = report_text(day, previous_day, current, previous, closes,
-                              preliminary=preliminary, correction=correction or state.get('correction', False))
+                              preliminary=preliminary, correction=correction or state.get('correction', False),
+                              reviewed=reviewed)
         for publisher in missing:
             try:
                 callback = (lambda status, detail, name=publisher.channel_name:

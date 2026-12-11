@@ -30,6 +30,8 @@ USER_PATH = re.compile(r"/user/([A-Za-z0-9_-]+)/?")
 POST_API = "https://www.douyin.com/aweme/v1/web/aweme/post/"
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+POST_MAX_ATTEMPTS = 3
+POST_RETRY_DELAYS = (120, 600)
 
 
 class DouyinFetchError(ValueError):
@@ -72,6 +74,19 @@ def _fetch_failure_reason(error: Exception) -> str:
         reason = str(error)
         return reason if reason in known_errors else "响应格式无法解析"
     return type(error).__name__
+
+
+def _post_failure_detail(error: Exception) -> str:
+    """Keep actionable yt-dlp detail while hiding URLs and credentials."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(error)).strip()
+    text = re.sub(r"https?://\S+", "<媒体地址>", text)
+    text = re.sub(
+        r"(?i)\b(cookie|token|sessionid|sessionid_ss|ms_token|ttwid)=([^;\s]+)",
+        r"\1=<已隐藏>",
+        text,
+    )
+    text = " ".join(text.split())
+    return f"{type(error).__name__}：{text[:300]}" if text else type(error).__name__
 
 
 def _cookie_login_age_days(cookie: str, now: float | None = None) -> int | None:
@@ -144,6 +159,9 @@ class DouyinUpdateMonitor:
         self.pool = BackgroundPool("douyin-post", workers=2, max_pending=128)
         self.thread = threading.Thread(target=self._run, name="douyin-update-monitor", daemon=True)
         self.backoff: dict[str, float] = {}
+        retries = self.state.get("__post_retries__")
+        if not isinstance(retries, dict):
+            self.state["__post_retries__"] = {}
 
     def start(self):
         self.thread.start()
@@ -162,6 +180,59 @@ class DouyinUpdateMonitor:
                 os.replace(temp, self.state_path)
             finally:
                 temp.unlink(missing_ok=True)
+
+    def _post_retry_record(self, sec_uid: str, post_id: str) -> dict:
+        retries = self.state.get("__post_retries__")
+        if not isinstance(retries, dict):
+            retries = self.state["__post_retries__"] = {}
+        account = retries.get(sec_uid)
+        if not isinstance(account, dict):
+            account = retries[sec_uid] = {}
+        record = account.get(post_id)
+        return record if isinstance(record, dict) else {}
+
+    def _record_post_failure(self, sec_uid: str, post_id: str, error: Exception) -> dict:
+        detail = _post_failure_detail(error)
+        with self.state_lock:
+            retries = self.state.setdefault("__post_retries__", {})
+            if not isinstance(retries, dict):
+                retries = self.state["__post_retries__"] = {}
+            account = retries.setdefault(sec_uid, {})
+            if not isinstance(account, dict):
+                account = retries[sec_uid] = {}
+            previous = account.get(post_id)
+            attempts = int(previous.get("attempts", 0)) + 1 if isinstance(previous, dict) else 1
+            terminal = attempts >= POST_MAX_ATTEMPTS
+            delay = 0 if terminal else POST_RETRY_DELAYS[min(attempts - 1, len(POST_RETRY_DELAYS) - 1)]
+            record = {
+                "attempts": attempts,
+                "last_error": detail,
+                "status": "terminal" if terminal else "waiting",
+                "next_retry_at": None if terminal else time.time() + delay,
+                "updated_at": time.time(),
+            }
+            account[post_id] = record
+            try:
+                self._save_state()
+            except Exception:
+                logger.warning("抖音失败重试状态保存失败（{}，{}），保留当前内存状态", sec_uid, post_id)
+        return record
+
+    def _post_retry_due(self, sec_uid: str, post_id: str) -> bool:
+        with self.state_lock:
+            record = self._post_retry_record(sec_uid, post_id)
+            if not record or record.get("status") == "terminal":
+                return False
+            next_retry = record.get("next_retry_at")
+            return not isinstance(next_retry, (int, float)) or next_retry <= time.time()
+
+    def _clear_post_retry(self, sec_uid: str, post_id: str) -> None:
+        retries = self.state.get("__post_retries__")
+        if not isinstance(retries, dict):
+            return
+        account = retries.get(sec_uid)
+        if isinstance(account, dict):
+            account.pop(post_id, None)
 
     def _session(self):
         session = requests.Session()
@@ -356,6 +427,12 @@ class DouyinUpdateMonitor:
                 seen = self.state.get(sec_uid, [])
                 if isinstance(seen, list) and post_id in seen:
                     continue
+                retry_record = self._post_retry_record(sec_uid, post_id)
+                if retry_record.get("status") == "terminal":
+                    continue
+                next_retry = retry_record.get("next_retry_at")
+                if isinstance(next_retry, (int, float)) and next_retry > time.time():
+                    continue
             self.pool.submit((sec_uid, post_id), self._process, sec_uid, creator, item)
 
     def _fetch_post_detail(self, session, post_id: str) -> dict:
@@ -458,6 +535,12 @@ class DouyinUpdateMonitor:
                 if post_id not in seen:
                     seen.append(post_id)
                     self.state[sec_uid] = seen[-1000:]
+                    retry_group = self.state.get("__post_retries__", {})
+                    account_retries = retry_group.get(sec_uid) if isinstance(retry_group, dict) else None
+                    original_retry = (account_retries.get(post_id)
+                                      if isinstance(account_retries, dict) else None)
+                    if isinstance(account_retries, dict):
+                        account_retries.pop(post_id, None)
                     first_seen_group = self.state.get("__first_seen__", {})
                     first_seen = first_seen_group.get(sec_uid, {}) if isinstance(first_seen_group, dict) else {}
                     if not isinstance(first_seen, dict):
@@ -480,6 +563,8 @@ class DouyinUpdateMonitor:
                             self.state.pop(sec_uid, None)
                         else:
                             self.state[sec_uid] = original_seen
+                        if isinstance(account_retries, dict) and original_retry is not None:
+                            account_retries[post_id] = original_retry
                         if first_seen_time is not None:
                             first_seen[post_id] = first_seen_time
                         if pending is not None:
@@ -488,11 +573,22 @@ class DouyinUpdateMonitor:
             (folder / "处理状态.md").unlink(missing_ok=True)
             self._event(folder, "总结", "完成", "抖音作品处理完成")
         except Exception as exc:
+            retry_record = self._record_post_failure(sec_uid, post_id, exc)
+            attempts = retry_record["attempts"]
+            terminal = retry_record["status"] == "terminal"
+            retry_note = (
+                f"自动重试已停止，共失败 {attempts} 次；请人工核对后重新处理。"
+                if terminal
+                else f"第 {attempts}/{POST_MAX_ATTEMPTS} 次失败，允许后续有限重试。"
+            )
             (folder / "处理状态.md").write_text(
                 f"# 处理状态\n\n- 失败阶段：抖音作品处理\n- 原因类别：{type(exc).__name__}\n"
-                "- 将在下轮监听时重试。\n", encoding="utf-8")
+                f"- 原因：{retry_record['last_error']}\n- 状态：{retry_note}\n",
+                encoding="utf-8")
             self._event(folder, "总结", "失败", f"抖音作品处理失败：{type(exc).__name__}")
-            logger.warning("抖音作品处理失败（{}，{}），稍后重试：{}", creator, post_id, type(exc).__name__)
+            logger.warning("抖音作品处理失败（{}，{}，第 {}/{} 次）：{}",
+                           creator, post_id, attempts, POST_MAX_ATTEMPTS,
+                           retry_record["last_error"])
             return
         if notification and self.publish_dynamic:
             self._send_notification(sec_uid, post_id)

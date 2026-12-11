@@ -41,6 +41,8 @@ class BilibiliUpdateMonitor:
     video_part_watch_interval_seconds = 600
     video_part_watch_expire_seconds = 7 * 24 * 60 * 60
     video_final_quiet_seconds = 45 * 60
+    task_max_attempts = 3
+    task_retry_delays = (120, 600)
 
     @staticmethod
     def _failure_label(error: Exception) -> str:
@@ -136,6 +138,8 @@ class BilibiliUpdateMonitor:
                 elif record.get('status') == 'dispatching':
                     record['status'] = 'uncertain'
                     recovered_watches = True
+        if self._recover_part_notifications():
+            recovered_watches = True
         if recovered_watches:
             self._save_state()
         self.session_lock = threading.Lock()
@@ -153,9 +157,22 @@ class BilibiliUpdateMonitor:
         self.retry_item_lock = threading.Lock()
         for creator_state in self.state.values():
             if isinstance(creator_state, dict):
-                self.retry_item_ids.update(str(item_id) for item_id in [
-                    *creator_state.get("download_pending", []), *creator_state.get("pipeline_pending", []),
-                ])
+                pending = {
+                    str(item_id) for item_id in [
+                        *creator_state.get("download_pending", []),
+                        *creator_state.get("pipeline_pending", []),
+                    ]
+                }
+                retries = creator_state.get("task_retries", {})
+                if not isinstance(retries, dict):
+                    retries = {}
+                for item_id in pending:
+                    record = retries.get(item_id)
+                    if not isinstance(record, dict):
+                        self.retry_item_ids.add(item_id)
+                    elif (record.get("status") != "terminal"
+                          and float(record.get("next_retry_at") or 0) <= time.time()):
+                        self.retry_item_ids.add(item_id)
         self.stop_event = threading.Event()
         self.download_queue: queue.Queue[dict[str, Any] | None] = TimedQueue()
         self.download_threads = [
@@ -235,7 +252,9 @@ class BilibiliUpdateMonitor:
         with self.state_lock:
             state = self.state.get(mid, {})
             state['pipeline_pending'] = [value for value in state.get('pipeline_pending', []) if value != item_id]
+            state['download_pending'] = [value for value in state.get('download_pending', []) if value != item_id]
             state.setdefault('folders', {}).pop(item_id, None)
+            state.setdefault('task_retries', {}).pop(item_id, None)
             self._save_state()
         with self.retry_item_lock:
             self.retry_item_ids.discard(item_id)
@@ -255,6 +274,118 @@ class BilibiliUpdateMonitor:
             temp_path = self.state_path.with_suffix(".tmp")
             temp_path.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
             temp_path.replace(self.state_path)
+
+    def _recover_part_notifications(self) -> bool:
+        """Legacy retries already published completed parts; keep those pages at most-once."""
+        changed = False
+        for creator_state in self.state.values():
+            if not isinstance(creator_state, dict):
+                continue
+            pending = {
+                str(item_id) for item_id in [
+                    *creator_state.get("pipeline_pending", []),
+                    *creator_state.get("download_pending", []),
+                ]
+            }
+            folders = creator_state.get("folders", {})
+            if not pending or not isinstance(folders, dict):
+                continue
+            notifications = creator_state.setdefault("part_notifications", {})
+            if not isinstance(notifications, dict):
+                notifications = creator_state["part_notifications"] = {}
+            for item_id in pending:
+                folder_name = folders.get(item_id)
+                if not folder_name:
+                    continue
+                folder = next((
+                    creator_dir / folder_name
+                    for creator_dir in self.output_root.iterdir()
+                    if creator_dir.is_dir() and (creator_dir / folder_name).is_dir()
+                ), None)
+                if folder is None:
+                    continue
+                pages = {
+                    int(match.group(1))
+                    for path in folder.glob("P[0-9][0-9][0-9]_内容总结.png")
+                    if path.is_file() and (match := re.fullmatch(r"P(\d{3})_内容总结\.png", path.name))
+                }
+                if not pages:
+                    continue
+                record = notifications.setdefault(item_id, {})
+                if not isinstance(record, dict):
+                    record = notifications[item_id] = {}
+                published = record.setdefault("pages", {})
+                if not isinstance(published, dict):
+                    published = record["pages"] = {}
+                for page in pages:
+                    if str(page) not in published:
+                        published[str(page)] = {
+                            "status": "legacy",
+                            "migrated_at": time.time(),
+                        }
+                        changed = True
+        return changed
+
+    def _published_part_pages(self, mid: str, item_id: str) -> set[int]:
+        with self.state_lock:
+            creator_state = self.state.get(mid, {})
+            notifications = creator_state.get("part_notifications", {})
+            record = notifications.get(item_id, {}) if isinstance(notifications, dict) else {}
+            pages = record.get("pages", {}) if isinstance(record, dict) else {}
+            if not isinstance(pages, dict):
+                return set()
+            published = set()
+            for page, state in pages.items():
+                if isinstance(state, dict) and state.get("status") in ("queued", "submitted", "legacy"):
+                    try:
+                        published.add(int(page))
+                    except (TypeError, ValueError):
+                        continue
+            return published
+
+    def _part_pages_to_notify(self, mid: str, item_id: str, pages: set[int]) -> set[int]:
+        return set(pages) - self._published_part_pages(mid, item_id)
+
+    def _publish_part_once(self, task: dict, result: dict[str, Any]) -> bool:
+        if not self.publish_dynamic:
+            return False
+        page = int(result["page"])
+        mid, item_id = str(task["mid"]), str(task["item_id"])
+        with self.state_lock:
+            creator_state = self.state.get(mid, {})
+            notifications = creator_state.setdefault("part_notifications", {})
+            record = notifications.setdefault(item_id, {})
+            pages = record.setdefault("pages", {})
+            current = pages.get(str(page))
+            if isinstance(current, dict) and current.get("status") in ("queued", "submitted", "legacy"):
+                return False
+            pages[str(page)] = {"status": "queued", "updated_at": time.time()}
+            self._save_state()
+        try:
+            accepted = self.publish_dynamic(
+                "",
+                f"{task.get('original_title') or '视频投稿'}_分段总结_{page}P\n"
+                f"UP主：{task['creator']}\n类型：视频投稿\n"
+                f"发布时间：{task.get('published_at_text') or '未知'}\n"
+                f"原动态：https://t.bilibili.com/{item_id}",
+                result["images"],
+                files=result.get("files", ()),
+                idempotency_key=f"bilibili:part:{item_id}:{page}",
+            )
+        except Exception:
+            with self.state_lock:
+                pages.pop(str(page), None)
+                self._save_state()
+            raise
+        if accepted in (False, 0, None):
+            with self.state_lock:
+                pages.pop(str(page), None)
+                self._save_state()
+            return False
+        with self.state_lock:
+            pages[str(page)] = {"status": "queued", "updated_at": time.time()}
+            self._save_state()
+        return True
 
     def _clear_download_pending(self, mid: str, item_id: str) -> None:
         with self.state_lock:
@@ -950,18 +1081,60 @@ class BilibiliUpdateMonitor:
         if not isinstance(task, dict):
             logger.warning(f"B站{phase}任务格式错误，已跳过，继续后续任务")
             return
-        logger.warning(f"B站{phase}失败（{task.get('creator')}，{task.get('item_id')}），继续后续任务")
+        item_id = str(task.get('item_id') or '')
+        mid = str(task.get('mid') or '')
+        reason = self._failure_label(error)
+        attempts = 1
+        terminal = False
+        delay = 0
+        if item_id and mid:
+            try:
+                with self.state_lock:
+                    creator_state = self.state.setdefault(mid, {})
+                    retries = creator_state.setdefault("task_retries", {})
+                    if not isinstance(retries, dict):
+                        retries = creator_state["task_retries"] = {}
+                    previous = retries.get(item_id)
+                    attempts = int(previous.get("attempts", 0)) + 1 if isinstance(previous, dict) else 1
+                    terminal = attempts >= self.task_max_attempts
+                    delay = 0 if terminal else self.task_retry_delays[
+                        min(attempts - 1, len(self.task_retry_delays) - 1)
+                    ]
+                    retries[item_id] = {
+                        "attempts": attempts,
+                        "status": "terminal" if terminal else "waiting",
+                        "last_error": reason,
+                        "next_retry_at": None if terminal else time.time() + delay,
+                        "phase": phase,
+                        "updated_at": time.time(),
+                    }
+                    if terminal:
+                        creator_state["pipeline_pending"] = [
+                            value for value in creator_state.get("pipeline_pending", [])
+                            if str(value) != item_id
+                        ]
+                        creator_state["download_pending"] = [
+                            value for value in creator_state.get("download_pending", [])
+                            if str(value) != item_id
+                        ]
+                    self._save_state()
+            except Exception:
+                logger.warning('B站失败重试状态保存失败，其他任务继续')
+        retry_note = (
+            f'自动重试已停止（共 {attempts}/{self.task_max_attempts} 次），请人工核对'
+            if terminal else
+            f'第 {attempts}/{self.task_max_attempts} 次失败，{delay} 秒后有限重试'
+        )
+        logger.warning("B站{}失败（{}，{}）：{}；{}",
+                       phase, task.get('creator'), item_id or '未知', reason, retry_note)
         stage = '下载' if '下载' in phase else '总结' if '总结' in phase else '转写'
-        self._stage_event(task, stage, '失败', f'{phase}失败：{self._failure_label(error)}')
-        if task.get('item_id'):
+        self._stage_event(task, stage, '失败', f'{phase}失败：{reason}；{retry_note}')
+        if item_id:
             with self.active_lock:
-                self.active_items.discard((task.get('mid'), task['item_id']))
+                self.active_items.discard((mid, item_id))
             with self.retry_item_lock:
-                self.retry_item_ids.add(task['item_id'])
+                self.retry_item_ids.discard(item_id)
         if task.get('kind') in ('video', 'video_download', 'video_parts_refresh'):
-            with self.retry_item_lock:
-                if task.get('item_id'):
-                    self.retry_item_ids.add(task['item_id'])
             try:
                 self._set_video_part_watch_pending(task['mid'], task['item_id'], False)
             except Exception:
@@ -971,7 +1144,8 @@ class BilibiliUpdateMonitor:
             status_path = Path(task['folder']) / '处理状态.md'
             previous = status_path.read_text(encoding='utf-8') if status_path.is_file() else '# 处理状态\n'
             status_path.write_text(
-                previous.rstrip() + f"\n\n- {phase}失败：{error_text}\n", encoding='utf-8')
+                previous.rstrip() + f"\n\n- {phase}失败：{error_text}\n- 状态：{retry_note}\n",
+                encoding='utf-8')
         except Exception:
             logger.warning('B站失败任务的状态文件写入失败，其他任务继续')
 
@@ -1141,6 +1315,16 @@ class BilibiliUpdateMonitor:
                 logger.info('B站总结开始（{}，{}）', task['creator'], task['item_id'])
                 self._stage_event(task, '总结', '开始', 'B站内容总结开始')
                 if task["kind"] == "video":
+                    page_numbers = {
+                        int(part["page"]) for part in task.get("video_parts", [])
+                    }
+                    requested_pages = (
+                        {int(page) for page in task["new_pages"]}
+                        if task.get("new_pages") is not None else page_numbers
+                    )
+                    notify_pages = self._part_pages_to_notify(
+                        str(task["mid"]), str(task["item_id"]), requested_pages,
+                    )
                     processed = LiveTranscriber.process_recorded_video_parts(
                         video_parts=task["video_parts"],
                         transcripts_ready=True,
@@ -1154,19 +1338,9 @@ class BilibiliUpdateMonitor:
                         api_model=self.api_model,
                         speech_music_separation=self.speech_music_separation,
                         speech_music_model=self.speech_music_model,
-                        on_part_ready=lambda result: self.publish_dynamic(
-                            "",
-                            f"{task.get('original_title') or '视频投稿'}_分段总结_{result['page']}P\n"
-                            f"UP主：{task['creator']}\n类型：视频投稿\n"
-                            f"发布时间：{task.get('published_at_text') or '未知'}\n"
-                            f"原动态：https://t.bilibili.com/{task['item_id']}",
-                            result["images"],
-                            files=result.get("files", ()),
-                        ) if self.publish_dynamic else None,
+                        on_part_ready=lambda result: self._publish_part_once(task, result),
                         parts_only=True,
-                        notify_part_pages=(
-                            set(task["new_pages"]) if task.get("new_pages") is not None else None
-                        ),
+                        notify_part_pages=notify_pages,
                     )
                     if not processed:
                         raise RuntimeError("视频分 P 转写未完整完成，将在后续轮询重试")
@@ -1420,10 +1594,33 @@ class BilibiliUpdateMonitor:
                 cookie_path.unlink(missing_ok=True)
         return video_parts
 
+    def _activate_due_retries(self, mid: str) -> None:
+        now = time.time()
+        with self.state_lock:
+            creator_state = self.state.get(mid, {})
+            retries = creator_state.get("task_retries", {})
+            pending = {
+                str(item_id) for item_id in [
+                    *creator_state.get("download_pending", []),
+                    *creator_state.get("pipeline_pending", []),
+                ]
+            }
+            due = {
+                str(item_id) for item_id, record in retries.items()
+                if str(item_id) in pending
+                and isinstance(record, dict)
+                and record.get("status") == "waiting"
+                and float(record.get("next_retry_at") or 0) <= now
+            } if isinstance(retries, dict) else set()
+        if due:
+            with self.retry_item_lock:
+                self.retry_item_ids.update(due)
+
     def _poll_creator(self, mid: str) -> None:
         creator_state = self.state.get(mid)
         cutoff_marker = self.new_content_after.isoformat()
         cutoff_changed = not isinstance(creator_state, dict) or creator_state.get("cutoff") != cutoff_marker
+        self._activate_due_retries(mid)
         with self.retry_item_lock:
             retries_pending = bool(self.retry_item_ids)
         # Do one catch-up scan after upgrading the poller so posts missed by
@@ -1480,6 +1677,10 @@ class BilibiliUpdateMonitor:
                     "final_notifications": creator_state.get("final_notifications", {}) if isinstance(creator_state, dict) else {},
                     "download_pending": creator_state.get("download_pending", [])
                     if isinstance(creator_state, dict) else [],
+                    "task_retries": creator_state.get("task_retries", {})
+                    if isinstance(creator_state, dict) else {},
+                    "part_notifications": creator_state.get("part_notifications", {})
+                    if isinstance(creator_state, dict) else {},
                     "video_part_watches": creator_state.get("video_part_watches", {})
                     if isinstance(creator_state, dict) else {},
                 }

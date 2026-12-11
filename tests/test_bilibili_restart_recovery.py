@@ -3,6 +3,7 @@
 import datetime as dt
 import queue
 import threading
+import time
 from zoneinfo import ZoneInfo
 
 from src.bilibili_updates import BilibiliUpdateMonitor
@@ -162,3 +163,110 @@ def test_restart_resumes_downloaded_video_without_transcript(tmp_path):
 
     assert monitor._incomplete_video_ids_from_folders('censensr') == {item_id}
     assert queued == [item_id]
+
+
+def test_existing_completed_parts_are_marked_as_already_notified(tmp_path):
+    item_id = 'post'
+    folder = tmp_path / 'UP' / 'UP_2026-12-07_20-00-00'
+    folder.mkdir(parents=True)
+    for page in (1, 2):
+        (folder / f'P{page:03d}_内容总结.png').write_bytes(b'png')
+    monitor = BilibiliUpdateMonitor.__new__(BilibiliUpdateMonitor)
+    monitor.output_root = tmp_path
+    monitor.state_lock = threading.RLock()
+    monitor.state = {
+        'mid': {
+            'pipeline_pending': [item_id],
+            'download_pending': [item_id],
+            'folders': {item_id: folder.name},
+        }
+    }
+
+    assert monitor._recover_part_notifications() is True
+    assert monitor._published_part_pages('mid', item_id) == {1, 2}
+    assert monitor._recover_part_notifications() is False
+
+
+def test_part_notification_is_published_at_most_once(tmp_path):
+    published = []
+    monitor = BilibiliUpdateMonitor.__new__(BilibiliUpdateMonitor)
+    monitor.state_path = tmp_path / 'state.json'
+    monitor.state_lock = threading.RLock()
+    monitor.state = {'mid': {'part_notifications': {}}}
+    monitor.publish_dynamic = lambda *args, **kwargs: published.append((args, kwargs)) or 1
+    task = {
+        'mid': 'mid',
+        'item_id': 'post',
+        'creator': 'UP',
+        'original_title': '标题',
+        'published_at_text': '2026-12-07 20:00:00',
+    }
+    result = {'page': 1, 'images': ['summary.png', 'mindmap.png'], 'files': ['transcript.md']}
+
+    assert monitor._publish_part_once(task, result) is True
+    assert monitor._publish_part_once(task, result) is False
+
+    assert len(published) == 1
+    assert published[0][1]['idempotency_key'] == 'bilibili:part:post:1'
+    assert monitor.state['mid']['part_notifications']['post']['pages']['1']['status'] == 'queued'
+
+
+def test_task_failure_stops_after_three_attempts_and_clears_pending(tmp_path):
+    item_id = 'post'
+    mid = 'mid'
+    folder = tmp_path / 'UP'
+    folder.mkdir()
+    monitor = BilibiliUpdateMonitor.__new__(BilibiliUpdateMonitor)
+    monitor.state_path = tmp_path / 'state.json'
+    monitor.state_lock = threading.RLock()
+    monitor.state = {
+        mid: {
+            'pipeline_pending': [item_id],
+            'download_pending': [item_id],
+            'task_retries': {},
+        }
+    }
+    monitor.retry_item_lock = threading.Lock()
+    monitor.retry_item_ids = {item_id}
+    monitor.active_lock = threading.Lock()
+    monitor.active_items = {(mid, item_id)}
+    monitor.on_stage_event = None
+    task = {
+        'kind': 'video',
+        'mid': mid,
+        'item_id': item_id,
+        'creator': 'UP',
+        'folder': folder,
+    }
+
+    for _ in range(3):
+        monitor._record_task_failure(task, RuntimeError('summarizer unavailable'), '后台转写/总结')
+
+    retry = monitor.state[mid]['task_retries'][item_id]
+    assert retry['attempts'] == 3
+    assert retry['status'] == 'terminal'
+    assert monitor.state[mid]['pipeline_pending'] == []
+    assert monitor.state[mid]['download_pending'] == []
+    assert item_id not in monitor.retry_item_ids
+    assert (mid, item_id) not in monitor.active_items
+    assert '自动重试已停止' in (folder / '处理状态.md').read_text(encoding='utf-8')
+
+
+def test_due_bilibili_retry_is_activated_only_after_its_delay():
+    monitor = BilibiliUpdateMonitor.__new__(BilibiliUpdateMonitor)
+    monitor.state_lock = threading.RLock()
+    monitor.retry_item_lock = threading.Lock()
+    monitor.retry_item_ids = set()
+    monitor.state = {
+        'mid': {
+            'pipeline_pending': ['post'],
+            'download_pending': ['post'],
+            'task_retries': {
+                'post': {'status': 'waiting', 'next_retry_at': time.time() - 1},
+            },
+        }
+    }
+
+    monitor._activate_due_retries('mid')
+
+    assert monitor.retry_item_ids == {'post'}

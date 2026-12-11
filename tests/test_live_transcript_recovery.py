@@ -182,8 +182,9 @@ def test_summary_time_refs_resolve_to_correct_video_page_and_source():
                                source, frames)
     with pytest.raises(SummaryResponseError, match='不在对应材料'):
         validate_summary_time_refs('图表【画面 P1 00:00:05】', source, frames)
+    validate_summary_time_refs('回落【逐字稿 P2 00:00:02】', source, frames)
     with pytest.raises(SummaryResponseError, match='不在对应材料'):
-        validate_summary_time_refs('回落【逐字稿 P2 00:00:02】', source, frames)
+        validate_summary_time_refs('回落【逐字稿 P2 00:00:03】', source, frames)
     with pytest.raises(SummaryResponseError, match='格式无效'):
         validate_summary_time_refs('上涨【逐字稿 00:00】', source, frames)
     with pytest.raises(SummaryResponseError, match='不在对应材料'):
@@ -202,9 +203,9 @@ def test_video_time_guide_uses_verified_speech_positions_and_page_order():
                '## 银行\n\n银行观点【逐字稿 P2 00:00:03】；'
                '画面数据【画面 P2 00:00:05】。')
     output = _summary_with_video_guide(summary, source)
-    assert output.startswith('## 视频时间总结指引\n\n'
-                             '- P1 00:00:10 — 科创板\n'
-                             '- P2 00:00:03 — 银行\n\n')
+    assert output.startswith('## 内容时间索引\n\n'
+                             '- P1 00:00:10–00:00:12 — 科创板\n'
+                             '- P2 00:00:03–00:00:06 — 银行\n\n')
     assert output.endswith(summary)
     assert '- P2 00:00:05' not in output
 
@@ -213,7 +214,7 @@ def test_video_time_guide_skips_unverified_or_missing_positions():
     source = '- **00:00:01.000 → 00:00:02.000** 一段讲话'
     output = _summary_with_video_guide('观点【逐字稿 00:09:00】', source)
     assert '00:09:00 —' not in output
-    assert '暂无可核对的逐字稿时间点' in output
+    assert '00:00:01–00:00:02 — 本段逐字稿可核验范围' in output
 
 
 def test_video_time_guide_groups_repeated_topic_and_uses_earliest_reference():
@@ -222,7 +223,7 @@ def test_video_time_guide_groups_repeated_topic_and_uses_earliest_reference():
     summary = ('## 交易策略\n\n后续分析【逐字稿 00:00:10】。\n\n'
                '开始讨论【逐字稿 00:00:05】。')
     guide = _summary_with_video_guide(summary, source).split('\n\n', 2)[0:2]
-    assert guide[1] == '- 00:00:05 — 交易策略'
+    assert guide[1] == '- 00:00:05–00:00:11 — 交易策略'
 
 
 def test_video_time_guide_uses_heading_at_each_citation():
@@ -231,18 +232,42 @@ def test_video_time_guide_uses_heading_at_each_citation():
     summary = ('## 第一项\n说明【逐字稿 00:00:01】。\n'
                '## 第二项\n说明【逐字稿 00:00:09】。')
     guide = _summary_with_video_guide(summary, source)
-    assert '- 00:00:01 — 第一项' in guide
-    assert '- 00:00:09 — 第二项' in guide
+    assert '- 00:00:01–00:00:02 — 第一项' in guide
+    assert '- 00:00:09–00:00:10 — 第二项' in guide
 
 
-def test_part_summary_fallback_omits_generated_time_guide(tmp_path):
+def test_video_time_guide_keeps_distinct_focus_highlights_separate():
+    source = (
+        '- **00:00:10.000 → 00:00:12.000** 第一段讲话\n'
+        '- **00:01:10.000 → 00:01:15.000** 第二段讲话\n'
+        '- **00:02:20.000 → 00:02:28.000** 第三段讲话'
+    )
+    summary = (
+        '## 重点片段\n'
+        '- 第一段内容【逐字稿 00:00:10】【逐字稿 00:00:12】\n'
+        '- 第二段内容【逐字稿 00:01:10】【逐字稿 00:01:15】\n'
+        '- 第三段内容【逐字稿 00:02:20】【逐字稿 00:02:28】'
+    )
+
+    guide = _summary_with_video_guide(summary, source)
+
+    assert guide.count('- 00:') == 3
+    assert '- 00:00:10–00:00:12 — 第一段内容' in guide
+    assert '- 00:01:10–00:01:15 — 第二段内容' in guide
+    assert '- 00:02:20–00:02:28 — 第三段内容' in guide
+    assert '00:00:10–00:02:28' not in guide
+
+
+@pytest.mark.parametrize('heading', ['内容时间索引', '视频时间总结指引'])
+def test_part_summary_fallback_omits_generated_time_guide(tmp_path, heading):
     (tmp_path / 'P001_视频逐字稿.md').write_text('逐字稿', encoding='utf-8')
     (tmp_path / 'P001_内容总结.md').write_text(
-        '# 总结\n\n## 视频时间总结指引\n\n- P1 00:00:01 — 主题\n\n正文内容',
+        f'# 总结\n\n## {heading}\n\n- P1 00:00:01 — 主题\n\n正文内容',
         encoding='utf-8')
     notes = _saved_part_summary_fallback(
         tmp_path, 'P*_视频逐字稿.md', '_视频逐字稿.md', '_内容总结.md')
     assert '正文内容' in notes
+    assert '内容时间索引' not in notes
     assert '视频时间总结指引' not in notes
 
 
@@ -302,6 +327,84 @@ def test_invalid_time_reference_retries_before_saving(monkeypatch):
     assert '00:00:01' in summary and '00:08:00' not in summary
 
 
+def test_invalid_json_keeps_previous_complete_summary_and_repairs_time(monkeypatch):
+    requests = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            if len(requests) > 1:
+                return {'choices': [{'finish_reason': 'stop', 'message': {'content': '{invalid'}}]}
+            return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+                'summary_md': '主播认为行情回暖【逐字稿 00:08:00】',
+                'mindmap': {'title': '主题', 'branches': [{'name': '行情回暖'}]},
+            }, ensure_ascii=False)}}]}
+
+    monkeypatch.setattr('src.live_transcription.httpx.post',
+                        lambda *args, **kwargs: requests.append(kwargs['json']) or FakeResponse())
+    helper = LiveTranscriber.__new__(LiveTranscriber)
+    helper.anchor_name = '测试主播'
+    helper.api_key = 'test-only'
+    helper.api_base_url = 'https://example.invalid'
+    helper.api_model = 'test-model'
+    helper.errors = []
+
+    summary, _, _ = helper._request_summary_and_mindmap(
+        '总结直播', '整场直播总结',
+        source_text='- **00:00:01.000 → 00:00:02.000** 行情回暖', _enrich=False)
+
+    assert len(requests) == 2
+    assert summary == '主播认为行情回暖（时间点待核对）'
+    assert helper.errors == []
+
+
+def test_uncertain_focus_after_time_repair_is_recovered_from_verified_parts(monkeypatch):
+    summary_md = (
+        '## 一分钟速览\n- 摘要。\n'
+        '## 关键数据卡片\n| 指标 | 数值 |\n|---|---|\n| 市场 | 1 |\n'
+        '## 观点变化追踪\n暂无可比的上期总结。\n'
+        '## 重点片段\n- 无效位置【逐字稿 P1 00:09:00】【逐字稿 P1 00:09:01】\n'
+        '## 疑问与待验证清单\n待核。\n'
+        '## 字幕专有名词校对记录\n未发现可高置信校对项。'
+    )
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
+                'summary_md': summary_md,
+                'mindmap': {'title': '市场', 'branches': [{'name': '市场变化'}]},
+            }, ensure_ascii=False)}}]}
+
+    monkeypatch.setattr('src.live_transcription.httpx.post',
+                        lambda *args, **kwargs: FakeResponse())
+    helper = LiveTranscriber.__new__(LiveTranscriber)
+    helper.anchor_name = '测试主播'
+    helper.api_key = 'test-only'
+    helper.api_base_url = 'https://example.invalid'
+    helper.api_model = 'test-model'
+    helper.errors = []
+    source = ('## P1\n- **00:00:01.000 → 00:00:02.000** 前半段\n'
+              '## P2\n- **00:00:03.000 → 00:00:04.000** 后半段')
+    notes = ('第 1 段（P1）\n## 重点片段\n'
+             '- 前半段【逐字稿 00:00:01】【逐字稿 00:00:02】\n\n'
+             '第 2 段（P2）\n## 重点片段\n'
+             '- 后半段【逐字稿 00:00:03】【逐字稿 00:00:04】')
+
+    summary, _, _ = helper._request_summary_and_mindmap(
+        '总结整条视频', '测试主播 视频内容总结', source_text=source,
+        fallback_source_text=notes, _enrich=False, _json_retries=0)
+
+    focus = summary.split('## 重点片段', 1)[1].split('## ', 1)[0]
+    assert '前半段【逐字稿 P1 00:00:01】【逐字稿 P1 00:00:02】' in focus
+    assert '后半段【逐字稿 P2 00:00:03】【逐字稿 P2 00:00:04】' in focus
+    assert '00:09:00' not in focus
+
+
 def test_deepseek_flash_summary_disables_thinking_to_reserve_json_output(monkeypatch):
     requests = []
 
@@ -324,7 +427,7 @@ def test_deepseek_flash_summary_disables_thinking_to_reserve_json_output(monkeyp
     helper.api_model = 'deepseek-flash'
     helper.errors = []
     summary, _, _ = helper._request_summary_and_mindmap(
-        '总结视频', '视频总结',
+        '总结直播', '整场直播总结',
         source_text='- **00:00:01.000 → 00:00:02.000** 已核实', _enrich=False)
     assert summary == '已核实【逐字稿 00:00:01】'
     assert requests[0]['thinking'] == {'type': 'disabled'}
@@ -341,7 +444,7 @@ def test_p1_summary_retries_then_marks_unverifiable_time(monkeypatch):
         def json(self):
             return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
                 'summary_md': ('有效【逐字稿 P1 00:00:01】；'
-                               '错误位置【逐字稿 P1 00:00:02】；'
+                               '错误位置【逐字稿 P1 00:00:03】；'
                                '错误画面【画面 P1 00:00:01】'),
                 'mindmap': {'title': '主题', 'branches': [{'name': '有效'}]},
             }, ensure_ascii=False)}}]}
@@ -522,9 +625,12 @@ def test_recovers_truncated_recording_from_local_audio(tmp_path, monkeypatch):
             return iter([types.SimpleNamespace(start=0., end=1., text='补回的语音')]), None
 
     monkeypatch.setitem(sys.modules, 'faster_whisper', types.SimpleNamespace(WhisperModel=FakeModel))
+    monkeypatch.setattr('src.live_transcription.load_whisper_model',
+                        lambda *args, **kwargs: FakeModel())
     worker = LiveTranscriber.__new__(LiveTranscriber)
     worker.output_dir = tmp_path
     worker.anchor_name = 'anchor'
+    worker.started_at = datetime.datetime(2026, 12, 2, 9, 0)
     worker.segment_seconds = 10
     worker.sample_rate = 16000
     worker.captured_audio_seconds = 12
@@ -541,10 +647,15 @@ def test_recovers_truncated_recording_from_local_audio(tmp_path, monkeypatch):
     worker.model_name = 'small'
     worker.language = 'zh'
     worker.hotwords = []
+    worker.speech_separator = None
     worker.api_key = ''
     worker.errors = []
     completed_segments = []
     worker._summarize_segment = lambda index, transcript: completed_segments.append(index)
+
+    existing = tmp_path / 'anchor_2026-12-02_09-00-10'
+    for suffix in ('逐段逐字稿.md', '逐段总结.md', '逐段总结.png', '逐段思维导图.png'):
+        existing.with_name(f'{existing.name}_{suffix}').write_bytes(b'complete')
 
     worker._recover_recorded_audio()
 
@@ -556,7 +667,7 @@ def test_recovers_truncated_recording_from_local_audio(tmp_path, monkeypatch):
     assert worker.recording_coverage_ok
     assert worker.final_segments == {2}
     assert worker.pending_segment_notification is None
-    assert completed_segments == [1, 2]
+    assert completed_segments == [2]
     assert not any('失败' in error for error in worker.errors)
 
 
@@ -645,6 +756,8 @@ def test_early_audio_eof_does_not_summarize_partial_segment(tmp_path, monkeypatc
         WhisperModel=lambda *args, **kwargs: object(),
     ))
     monkeypatch.setitem(sys.modules, 'opencc', types.SimpleNamespace(OpenCC=lambda _: object()))
+    monkeypatch.setattr('src.live_transcription.load_whisper_model',
+                        lambda *args, **kwargs: object())
     worker = LiveTranscriber.__new__(LiveTranscriber)
     worker.cache_dir = tmp_path
     worker.anchor_name = 'anchor'
@@ -674,6 +787,258 @@ def test_early_audio_eof_does_not_summarize_partial_segment(tmp_path, monkeypatc
     assert not (tmp_path / 'segment_001.wav').exists()
 
 
+def test_live_windows_overlap_without_duplicate_boundary_segments(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        'src.live_transcription.load_whisper_model',
+        lambda *args, **kwargs: object(),
+    )
+    worker = LiveTranscriber.__new__(LiveTranscriber)
+    worker.cache_dir = tmp_path
+    worker.anchor_name = 'anchor'
+    worker.model_name = 'small'
+    worker.segment_seconds = 0
+    worker.window_seconds = 15
+    worker.window_overlap_seconds = 1
+    worker.sample_rate = 16000
+    worker.audio_queue = queue.Queue()
+    worker.audio_queue.put(b'\0' * (30 * worker.sample_rate * 2))
+    worker.audio_queue.put(None)
+    worker.audio_ended_before_stop = False
+    worker._stopped = True
+    worker._stop_event = threading.Event()
+    worker._stop_event.set()
+    worker.errors = []
+    worker.captured_audio_seconds = 0
+    windows = []
+    worker._try_transcribe_window = (
+        lambda model, converter, audio, offset, minimum=None, maximum=None:
+        windows.append((offset / worker.sample_rate, minimum, maximum))
+    )
+    worker._queue_completed_segment = lambda *args, **kwargs: None
+    worker._finish_worker_queues = lambda: None
+
+    worker._transcribe_audio()
+
+    assert windows == [
+        (0.0, None, 14.5),
+        (14.0, 14.5, 28.5),
+        (28.0, 28.5, None),
+    ]
+    assert worker.captured_audio_seconds == 30
+
+
+def test_live_window_boundary_midpoint_owns_each_segment(tmp_path):
+    worker = LiveTranscriber.__new__(LiveTranscriber)
+    worker.sample_rate = 16000
+    worker.language = 'zh'
+    worker.hotwords = []
+    worker.segment_seconds = 0
+    worker.transcript_lock = threading.Lock()
+    worker.segment_lock = threading.Lock()
+    worker.segment_lines = {}
+    worker.transcript_path = tmp_path / '直播逐字稿.md'
+    worker.transcript_path.write_text('', encoding='utf-8')
+
+    class Model:
+        def transcribe(self, *args, **kwargs):
+            return iter([
+                types.SimpleNamespace(start=0.1, end=0.8, text='前窗保留'),
+                types.SimpleNamespace(start=0.6, end=1.4, text='后窗保留'),
+            ]), None
+
+    worker._transcribe_window(
+        Model(),
+        types.SimpleNamespace(convert=lambda text: text),
+        b'\0' * (2 * worker.sample_rate * 16),
+        14 * worker.sample_rate,
+        minimum_start=14.5,
+        maximum_start=28.5,
+    )
+
+    transcript = worker.transcript_path.read_text(encoding='utf-8')
+    assert '前窗保留' not in transcript
+    assert '后窗保留' in transcript
+
+
+def test_forced_retranscription_rebuilds_only_requested_segments(tmp_path, monkeypatch):
+    worker = LiveTranscriber.__new__(LiveTranscriber)
+    worker.output_dir = tmp_path
+    worker.anchor_name = 'anchor'
+    worker.started_at = datetime.datetime(2026, 12, 2, 9, 0)
+    worker.segment_seconds = 10
+    worker.sample_rate = 16000
+    worker.captured_audio_seconds = 20
+    worker.recording_coverage_ok = True
+    worker.segment_lock = threading.Lock()
+    worker.transcript_lock = threading.Lock()
+    worker.segment_lines = {0: ['保留的首段\n'], 1: ['旧的第二段\n']}
+    worker.final_segments = set()
+    worker.pending_segment_notification = None
+    worker.transcript_path = tmp_path / '直播逐字稿.md'
+    worker.transcript_header = '# 逐字稿\n\n'
+    worker.transcript_path.write_text(
+        worker.transcript_header + '保留的首段\n旧的第二段\n', encoding='utf-8')
+    worker.refine_model_name = 'small'
+    worker.model_name = 'small'
+    worker.language = 'zh'
+    worker.hotwords = []
+    worker.speech_separator = None
+    worker.errors = []
+    sources = [(tmp_path / 'recording.mp4', 0.0, 20.0)]
+    worker._finalized_recorded_audio_sources = lambda: sources
+    worker._save_transcription_errors = lambda: None
+    worker._summarize_segment = lambda index, text: None
+    retranscribed = []
+
+    def transcribe(_model, _simplify, actual_sources, index, block_seconds, recorded_seconds):
+        assert actual_sources == sources
+        assert block_seconds == 10
+        assert recorded_seconds == 20
+        retranscribed.append(index)
+        return [f'新的第 {index + 1} 段\n']
+
+    worker._transcribe_recorded_segment = transcribe
+    monkeypatch.setattr(
+        'src.live_transcription.load_whisper_model',
+        lambda *args, **kwargs: object(),
+    )
+
+    worker._retranscribe_recorded_from(1)
+
+    result = worker.transcript_path.read_text(encoding='utf-8')
+    assert '保留的首段' in result
+    assert '旧的第二段' not in result
+    assert '新的第 2 段' in result
+    assert retranscribed == [1]
+    assert worker.final_segments == set()
+    assert worker.recording_coverage_ok
+
+
+def test_failed_forced_retranscription_preserves_existing_transcript(tmp_path, monkeypatch):
+    worker = LiveTranscriber.__new__(LiveTranscriber)
+    worker.output_dir = tmp_path
+    worker.anchor_name = 'anchor'
+    worker.started_at = datetime.datetime(2026, 12, 2, 9, 0)
+    worker.segment_seconds = 10
+    worker.sample_rate = 16000
+    worker.captured_audio_seconds = 20
+    worker.recording_coverage_ok = True
+    worker.segment_lock = threading.Lock()
+    worker.transcript_lock = threading.Lock()
+    worker.segment_lines = {0: ['旧首段\n'], 1: ['旧第二段\n']}
+    worker.final_segments = set()
+    worker.pending_segment_notification = None
+    worker.transcript_path = tmp_path / '直播逐字稿.md'
+    worker.transcript_header = '# 逐字稿\n\n'
+    original = worker.transcript_header + '旧首段\n旧第二段\n'
+    worker.transcript_path.write_text(original, encoding='utf-8')
+    worker.refine_model_name = 'small'
+    worker.model_name = 'small'
+    worker.language = 'zh'
+    worker.hotwords = []
+    worker.speech_separator = None
+    worker.errors = []
+    worker._finalized_recorded_audio_sources = lambda: [
+        (tmp_path / 'recording.mp4', 0.0, 20.0),
+    ]
+    worker._save_transcription_errors = lambda: None
+
+    def transcribe(_model, _simplify, _sources, index, _block_seconds, _recorded_seconds):
+        if index == 1:
+            raise RuntimeError('模拟 VAD 失败')
+        return ['新首段\n']
+
+    worker._transcribe_recorded_segment = transcribe
+    monkeypatch.setattr(
+        'src.live_transcription.load_whisper_model',
+        lambda *args, **kwargs: object(),
+    )
+
+    worker._retranscribe_recorded_from(0)
+
+    assert worker.transcript_path.read_text(encoding='utf-8') == original
+    assert not worker.recording_coverage_ok
+    assert any('强制重转写失败' in error for error in worker.errors)
+
+
+def test_recorded_video_force_mode_replaces_completed_transcript(tmp_path, monkeypatch):
+    video = tmp_path / '投稿视频.mp4'
+    video.write_bytes(b'video')
+    transcript = tmp_path / 'P001_视频逐字稿.md'
+    transcript.write_text(
+        '# 旧逐字稿\n\n- 视频文件：投稿视频.mp4\n\n- 旧内容\n',
+        encoding='utf-8',
+    )
+
+    calls = []
+
+    class Model:
+        def transcribe(self, *args, **kwargs):
+            calls.append(True)
+            return iter([types.SimpleNamespace(start=0.0, end=1.0, text='新内容')]), None
+
+    monkeypatch.setattr('src.live_transcription.load_whisper_model',
+                        lambda *args, **kwargs: Model())
+    parts = [{'page': 1, 'title': '测试视频', 'video_path': video}]
+
+    LiveTranscriber.transcribe_recorded_video_parts(
+        video_parts=parts,
+        output_dir=tmp_path,
+        anchor_name='主播',
+        model_name='small',
+        language='zh',
+        hotwords=[],
+        speech_music_separation=False,
+        force_retranscribe=True,
+    )
+
+    assert len(calls) == 1
+    assert '新内容' in transcript.read_text(encoding='utf-8')
+    assert '旧内容' not in transcript.read_text(encoding='utf-8')
+
+
+def test_recorded_video_force_failure_preserves_all_old_parts(tmp_path, monkeypatch):
+    videos = [tmp_path / f'P{page:03d}_投稿视频.mp4' for page in (1, 2)]
+    for video in videos:
+        video.write_bytes(b'video')
+    old_text = {
+        1: '# 旧 P1\n\n- 视频文件：P001_投稿视频.mp4\n\n- P1 旧内容\n',
+        2: '# 旧 P2\n\n- 视频文件：P002_投稿视频.mp4\n\n- P2 旧内容\n',
+    }
+    for page, text in old_text.items():
+        (tmp_path / f'P{page:03d}_视频逐字稿.md').write_text(text, encoding='utf-8')
+    merged = tmp_path / '视频逐字稿.md'
+    merged.write_text('旧合并稿', encoding='utf-8')
+
+    class Model:
+        def transcribe(self, path, **kwargs):
+            if 'P002' in str(path):
+                raise RuntimeError('第二 P 识别失败')
+            return iter([types.SimpleNamespace(start=0.0, end=1.0, text='P1 新内容')]), None
+
+    monkeypatch.setattr('src.live_transcription.load_whisper_model',
+                        lambda *args, **kwargs: Model())
+
+    with pytest.raises(RuntimeError, match='第二 P 识别失败'):
+        LiveTranscriber.transcribe_recorded_video_parts(
+            video_parts=[
+                {'page': 1, 'title': 'P1', 'video_path': videos[0]},
+                {'page': 2, 'title': 'P2', 'video_path': videos[1]},
+            ],
+            output_dir=tmp_path,
+            anchor_name='主播',
+            model_name='small',
+            language='zh',
+            hotwords=[],
+            speech_music_separation=False,
+            force_retranscribe=True,
+        )
+
+    assert (tmp_path / 'P001_视频逐字稿.md').read_text(encoding='utf-8') == old_text[1]
+    assert (tmp_path / 'P002_视频逐字稿.md').read_text(encoding='utf-8') == old_text[2]
+    assert merged.read_text(encoding='utf-8') == '旧合并稿'
+
+
 def test_finalization_does_not_accept_stale_summary(tmp_path):
     worker = LiveTranscriber.__new__(LiveTranscriber)
     worker.output_dir = tmp_path
@@ -696,6 +1061,26 @@ def test_finalization_does_not_accept_stale_summary(tmp_path):
     assert ('转写', '失败') in stages
     assert ('总结', '失败') in stages
     assert worker.finalized_event.is_set()
+
+
+def test_finalization_marks_failed_asr_windows_incomplete(tmp_path):
+    worker = LiveTranscriber.__new__(LiveTranscriber)
+    worker.output_dir = tmp_path
+    worker.transcript_path = tmp_path / '直播逐字稿.md'
+    worker.transcript_header = '# 逐字稿\n'
+    worker.transcript_path.write_text('# 逐字稿\n部分语音', encoding='utf-8')
+    worker.recording_coverage_ok = True
+    worker.transcription_window_failures = {0}
+    worker.summary_complete = True
+    worker.finalized_event = threading.Event()
+    worker._recover_recorded_audio = lambda: None
+    worker._finish_summary = lambda: None
+    stages = []
+    worker._emit_stage = lambda stage, status, message: stages.append((stage, status, message))
+
+    worker._finalize()
+
+    assert ('转写', '失败', '仍有 1 个分段未完成转写，请查看转写状态') in stages
 
 
 def test_stock_accounts_summary_context_and_li_daxiao_book(monkeypatch):
@@ -733,7 +1118,7 @@ def test_stock_accounts_summary_context_and_li_daxiao_book(monkeypatch):
 
     for account in ('奇点财情', 'censensr', 'CENSENSR'):
         helper.anchor_name = account
-        helper._request_summary_and_mindmap('今天市场如何？', '视频总结')
+        helper._request_summary_and_mindmap('今天市场如何？', '整场直播总结')
         stock_context = requests[-1]['messages'][0]['content']
         assert '该账号以股市和财经讨论为主' in stock_context
         assert '将 A 股、港股、美股和其他外围市场分别标明' in stock_context
@@ -803,8 +1188,17 @@ def test_bilibili_multipart_summary_keeps_p_sources_separate(tmp_path, monkeypat
             pass
 
         def json(self):
+            summary = (
+                '# 按分 P 整理\n\n'
+                '## 一分钟速览\n- 市场观点\n'
+                '## 关键数据卡片\n| 指标 | 数值 |\n|---|---|\n| 无 | 待核对 |\n'
+                '## 观点变化追踪\n暂无。\n'
+                '## 重点片段\n- 等待时间戳核对。\n'
+                '## 疑问与待验证清单\n暂无。\n'
+                '## 字幕专有名词校对记录\n未发现。'
+            )
             return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
-                'summary_md': '按分 P 整理',
+                'summary_md': summary,
                 'mindmap': {'title': '主题', 'branches': [{'name': '市场观点'}]},
             }, ensure_ascii=False)}}]}
 

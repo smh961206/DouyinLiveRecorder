@@ -409,21 +409,99 @@ def test_fact_citation_must_match_spoken_line_and_page():
         with pytest.raises(SummaryResponseError, match='口播位置'):
             validate_fact_verdicts(row(citation), evidence, source)
     fixed, changed = downgrade_invalid_fact_verdicts(row('P2 00:00:01'), evidence, source)
-    assert changed and '（待核原因：口播位置与主张不符）' in fixed
+    assert changed and '（待核原因：口播内容与主张不符）' in fixed
+    validate_fact_verdicts(row('P1 00:00:04'), evidence, source)
+
+
+def test_fact_citation_requires_fields_in_one_spoken_clause():
+    evidence = ('【资料2】 Tushare | 科创50 (000688.SH) | 交易日 20261202 '
+                '收盘 1000 点 | https://tushare.pro/document/2')
+    source = ('## P1\n- **00:00:01.000 → 00:00:04.000** '
+              '科创50成交额1000元，收盘1200点。\n')
+    row = ('| 科创50收盘1000点【逐字稿 P1 00:00:01】 | 科创50 | 收盘 | '
+           '1000点 | 2026-12-02 | 资料支持 | 【资料2】 |')
+    with pytest.raises(SummaryResponseError, match='口播位置'):
+        validate_fact_verdicts(row, evidence, source)
+    fixed, changed = downgrade_invalid_fact_verdicts(row, evidence, source)
+    assert changed
+    assert '（待核原因：口播内容与主张不符）' in fixed
+
+    missing_metric = row.replace(
+        '科创50收盘1000点【逐字稿 P1 00:00:01】',
+        '科创50为1000点【逐字稿 P1 00:00:01】')
+    with pytest.raises(SummaryResponseError, match='口播主张未对应'):
+        validate_fact_verdicts(missing_metric, evidence, source)
+
+
+def test_fact_downgrade_names_the_failed_field():
+    evidence = ('【资料2】 Tushare | 科创50 (000688.SH) | 交易日 20261202 '
+                '收盘 1000 点 | https://tushare.pro/document/2')
+    base = ('| 科创50收盘1000点【逐字稿 P1 00:00:01】 | 科创50 | 收盘 | '
+            '1000点 | 2026-12-02 | 资料支持 | 【资料2】 |')
+    object_row = base.replace('科创50', '创业板指')
+    date_row = base.replace('2026-12-02', '2026-12-03')
+    object_source = '## P1\n- **00:00:01.000 → 00:00:04.000** 创业板指收盘1000点。\n'
+    date_source = '## P1\n- **00:00:01.000 → 00:00:04.000** 科创50收盘1000点。\n'
+    object_fixed, _ = downgrade_invalid_fact_verdicts(object_row, evidence, object_source)
+    date_fixed, _ = downgrade_invalid_fact_verdicts(date_row, evidence, date_source)
+    assert '（待核原因：资料对象与口播不符）' in object_fixed
+    assert '（待核原因：资料日期与口播不符）' in date_fixed
+
+
+def test_fact_check_normalizes_chinese_numbers_and_rejects_negation():
+    evidence = ('【资料2】 Tushare | 科创50 (000688.SH) | 交易日 20261202 '
+                '收盘 1000 点 | https://tushare.pro/document/2')
+    source = '## P1\n- **00:00:01.000 → 00:00:04.000** 科创50收盘一千点。\n'
+    row = ('| 科创50收盘一千点【逐字稿 P1 00:00:01】 | 科创50 | 收盘 | '
+           '一千点 | 2026-12-02 | 资料支持 | 【资料2】 |')
+    validate_fact_verdicts(row, evidence, source)
+
+    contradicted = source.replace('收盘一千点', '并未收盘一千点')
+    with pytest.raises(SummaryResponseError, match='口播位置'):
+        validate_fact_verdicts(row, evidence, contradicted)
+    fixed, changed = downgrade_invalid_fact_verdicts(row, evidence, contradicted)
+    assert changed and '（待核原因：口播内容与主张不符）' in fixed
+
+
+def test_fact_check_requires_matching_rise_and_fall_direction():
+    evidence = ('【资料2】 Tushare | 科创50 (000688.SH) | 交易日 20261202 '
+                '涨跌幅 -2% | https://tushare.pro/document/2')
+    source = '## P1\n- **00:00:01.000 → 00:00:04.000** 科创50下跌2%。\n'
+    down = ('| 科创50下跌2%【逐字稿 P1 00:00:01】 | 科创50 | 涨跌幅 | '
+            '-2% | 2026-12-02 | 资料支持 | 【资料2】 |')
+    up = down.replace('下跌', '上涨').replace('-2%', '2%')
+    validate_fact_verdicts(down, evidence, source)
+    with pytest.raises(SummaryResponseError, match='口播位置'):
+        validate_fact_verdicts(up, evidence, source)
 
 
 def test_coverage_counts_only_claim_rows_and_is_idempotent():
     from src.summary_research import add_fact_check_coverage
 
+    source = '- **00:00:01.000 → 00:00:02.000** 科创50收盘1000点。\n'
     summary = ('## 观点与数据核准\n| 口播主张 | 对象 | 指标 | 数值与单位 | 日期 | 核准结论 | 依据 |\n'
                '|---|---|---|---|---|---|---|\n'
                '| 科创50收盘1000点【逐字稿 00:00:01】 | 科创50 | 收盘 | 1000点 | '
                '2026-12-02 | 资料支持 | 【资料2】 |\n'
                '| 创业板指待核 | 创业板指 | 收盘 | 900点 | 2026-12-02 | 待核 | 无 |\n'
                '## 其他\n主播观点。')
-    result = add_fact_check_coverage(summary)
-    assert '本表可核实主张 2 条；已逐字段核准 1 条；待核 1 条。' in result
-    assert add_fact_check_coverage(result) == result
+    result = add_fact_check_coverage(summary, source)
+    assert ('本表主张 2 条；已逐字段核准 1 条；待核 1 条；核准率 50%。'
+            '仅统计本表所列主张，不代表逐字稿全部观点均已被抽取。') in result
+    assert '逐字稿检测到 1 个带数值口播时间点，其中 1 个已列入本表。' in result
+    assert add_fact_check_coverage(result, source) == result
+
+
+def test_coverage_reports_numeric_claims_missing_from_empty_table():
+    from src.summary_research import add_fact_check_coverage
+
+    source = '- **00:00:01.000 → 00:00:02.000** 科创50收盘1000点。\n'
+    summary = '## 观点与数据核准\n\n未获得可逐字段核准的结论，相关说法待核。'
+    result = add_fact_check_coverage(summary, source)
+    assert '| 科创50收盘1000点。【逐字稿 00:00:01】 | 科创50 | 收盘 | 1000点 | 日期待核对 | 待核 |' in result
+    assert '本表主张 1 条' in result
+    assert '逐字稿检测到 1 个带数值口播时间点，其中 1 个已列入本表。' in result
+    assert add_fact_check_coverage(result, source) == result
 
 
 def test_summary_budget_stops_retries_after_timeout(monkeypatch):

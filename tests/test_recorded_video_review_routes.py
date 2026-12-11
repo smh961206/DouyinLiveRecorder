@@ -112,6 +112,6 @@ def test_bad_fact_row_becomes_pending_without_discarding_summary(tmp_path, monke
     summary, _title, branches = helper._request_summary_and_mindmap(
         '整理口播', '短内容', source_text=source, review_path=tmp_path / '校对稿.md')
     assert len(posts) == 1
-    assert '| 待核 | 【资料1】 （待核原因：对象、指标、数值、单位或日期不符） |' in summary
+    assert '| 待核 | 【资料1】 （待核原因：资料指标、数值或单位不符） |' in summary
     assert '主播说科创50收盘1200点' in summary
     assert all('已核准' not in branch['name'] for branch in branches)

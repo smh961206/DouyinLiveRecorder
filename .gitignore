@@ -169,6 +169,7 @@ backup_config/
 
 # 微信登录凭证、会话、收件人与本地发送队列（禁止提交）
 /data/wechat/
+/data/system_checks/
 /data/dashboard_runtime.json
 /data/dashboard_events.jsonl
 /data/dashboard_settings_state.json
@@ -176,3 +177,6 @@ backup_config/
 /data/dashboard_room_change.json
 /data/dashboard_queue_observation.json
 /data/dashboard_catalog.sqlite3
+
+# 本地配置含 API Key、Token、Cookie 和账号信息（禁止提交）
+/config/config.ini

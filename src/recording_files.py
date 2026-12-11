@@ -12,3 +12,10 @@ def recorded_ts_segments(output_template: str) -> list[str]:
     prefix = template.name.split('%', 1)[0]
     return sorted(str(path) for path in template.parent.iterdir()
                   if path.is_file() and path.suffix.lower() == '.ts' and path.name.startswith(prefix))
+
+
+def recording_retry_delay(return_code: int, loop_seconds: int) -> int:
+    """Wait longer after a failed recorder exit before creating a new session."""
+    if return_code == 0:
+        return 0
+    return min(max(int(loop_seconds) * 3, 60), 300)

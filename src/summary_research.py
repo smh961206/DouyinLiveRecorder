@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from src.summary_response import SummaryResponseError, build_time_index
 from src.utils import logger
 
 
@@ -34,6 +35,14 @@ _LONGBRIDGE_SLOT = threading.BoundedSemaphore(1)
 _PROVIDER_PAUSE: dict[tuple[str, str], float] = {}
 _PROVIDER_PAUSE_LOCK = threading.Lock()
 _LONGBRIDGE_MISSING_WARNED = False
+
+
+class FactVerdictError(SummaryResponseError):
+    """A fact-check row error with a stable user-facing downgrade reason."""
+
+    def __init__(self, detail: str, reason: str) -> None:
+        super().__init__(detail)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -680,32 +689,143 @@ def _spoken_citation_matches(claim: str, source_text: str, source_page: str,
                            r'(\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?】', claim)
     if not citations:
         return False
-    spoken = {}
-    page = source_page.lstrip('0') or source_page
-    for line in source_text.splitlines():
-        heading = re.match(r'^## P0*(\d+)\b', line)
-        if heading:
-            page = heading.group(1)
-        entry = re.match(r'^- \*\*(\d{2}:\d{2}:\d{2})(?:\.\d{1,3})? → '
-                         r'\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\*\*\s*(.*)$', line)
-        if entry:
-            spoken.setdefault((page, entry.group(1)), []).append(entry.group(2))
-    pages = {key[0] for key in spoken}
-    metric_words = ({'收盘', '收在', '收报'} if metric in ('收盘', '收盘价') else
-                    {'盘中', '现价', '报', '价格'} if metric in ('盘中价', '盘中价格', '接口返回价') else
-                    {'涨跌幅', '涨幅', '跌幅'} if metric == '涨跌幅' else set())
+    index = build_time_index(source_text, source_page=source_page)
+    pages = {line.page for line in index.speech_lines}
+    metric_words = _metric_words(metric)
+    if not metric_words:
+        return False
+    expected_direction = _value_direction(claim, wanted_value, metric)
     for cited_page, stamp in citations:
         if not cited_page and len(pages) > 1:
             continue
         target_page = (cited_page.lstrip('0') or cited_page) if cited_page else (source_page.lstrip('0') or source_page)
         if not target_page and pages:
             target_page = next(iter(pages))
-        for text in spoken.get((target_page, stamp), []):
-            if subject not in text or not any(word in text for word in metric_words):
-                continue
-            amounts = re.findall(r'([+-]?\d+(?:\.\d+)?)\s*(点|元|%|％)', text)
-            if any(Decimal(number) == wanted_value and unit.replace('％', '%') == wanted_unit
-                   for number, unit in amounts):
+        for line in index.lines_at_position(target_page, stamp):
+            if _fields_share_spoken_clause(
+                    line.text, subject, metric_words, wanted_value, wanted_unit,
+                    expected_direction):
+                return True
+    return False
+
+
+def _metric_words(metric: str) -> set[str]:
+    """Terms that genuinely identify the metric inside a spoken sentence."""
+    return ({'收盘', '收盘价', '收在', '收报', '报收'} if metric in ('收盘', '收盘价') else
+            {'盘中', '盘中价', '现价', '报', '价格', '成交价'}
+            if metric in ('盘中价', '盘中价格', '接口返回价') else
+            {'涨跌幅', '涨幅', '跌幅', '上涨', '下跌', '涨了', '跌了'}
+            if metric == '涨跌幅' else set())
+
+
+def _spoken_clauses(text: str) -> list[str]:
+    """Split enough context boundaries to keep unrelated figures from matching."""
+    return [part.strip() for part in re.split(r'[。！？；;，,]', text) if part.strip()]
+
+
+_CN_DIGITS = {
+    '零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4,
+    '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+}
+_CN_SMALL_UNITS = {'十': 10, '百': 100, '千': 1000}
+_CN_LARGE_UNITS = {'万': 10_000, '亿': 100_000_000}
+_AMOUNT_RE = re.compile(
+    r'([+-]?)(\d+(?:[.,]\d+)?|[零〇一二两三四五六七八九十百千万亿]+)'
+    r'\s*(百分点|%|％|点|元)'
+)
+_NEGATION_RE = re.compile(r'不|没|未|无|并非|不是|尚未|并未|否认|取消')
+_UP_WORDS = re.compile(r'上涨|涨了|涨幅|上升|增加|流入|买入|走高|拉升')
+_DOWN_WORDS = re.compile(r'下跌|跌了|跌幅|下降|减少|流出|卖出|走低|回落|跌破')
+
+
+def _chinese_integer(value: str) -> int:
+    """Parse explicit Chinese integers; reject ambiguous zero-unit shortcuts."""
+    if not value or any(char not in _CN_DIGITS and char not in _CN_SMALL_UNITS
+                        and char not in _CN_LARGE_UNITS for char in value):
+        raise ValueError('中文数字格式无效')
+    total = section = number = 0
+    last_unit = 0
+    zero_after_last_unit = False
+    for char in value:
+        if char in _CN_DIGITS:
+            digit = _CN_DIGITS[char]
+            zero_after_last_unit = zero_after_last_unit or (digit == 0 and last_unit > 0)
+            number = digit
+        elif char in _CN_SMALL_UNITS:
+            unit = _CN_SMALL_UNITS[char]
+            section += (number or 1) * unit
+            number = 0
+            last_unit = unit
+            zero_after_last_unit = False
+        else:
+            unit = _CN_LARGE_UNITS[char]
+            section += number
+            number = 0
+            total = (total + section) * unit if unit == 100_000_000 else total + section * unit
+            section = 0
+            last_unit = unit
+            zero_after_last_unit = False
+    if number and last_unit >= 10 and not zero_after_last_unit:
+        # Common spoken form: “一百二”=120, “一万二”=12000.
+        number *= last_unit // 10
+    return total + section + number
+
+
+def _parse_amounts(text: str) -> list[tuple[Decimal, str]]:
+    amounts = []
+    for sign, raw, unit in _AMOUNT_RE.findall(text):
+        try:
+            number = (Decimal(raw.replace(',', '')) if re.fullmatch(r'\d+(?:\.\d+)?', raw)
+                      else Decimal(_chinese_integer(raw)))
+        except (InvalidOperation, ValueError):
+            continue
+        if sign == '-':
+            number = -number
+        amounts.append((number, unit.replace('％', '%')))
+    return amounts
+
+
+def _parse_single_amount(text: str) -> tuple[Decimal, str] | None:
+    match = _AMOUNT_RE.fullmatch(text.strip())
+    if not match:
+        return None
+    amounts = _parse_amounts(text)
+    return amounts[0] if len(amounts) == 1 else None
+
+
+def _direction(text: str) -> str:
+    matches = [(match.start(), 'up') for match in _UP_WORDS.finditer(text)]
+    matches.extend((match.start(), 'down') for match in _DOWN_WORDS.finditer(text))
+    return max(matches, default=(-1, ''))[1]
+
+
+def _value_direction(text: str, value: Decimal, metric: str) -> str:
+    if metric != '涨跌幅':
+        return ''
+    direction = _direction(text)
+    if direction:
+        return direction
+    return 'down' if value < 0 else 'up' if value > 0 else ''
+
+
+def _fields_share_spoken_clause(text: str, subject: str, metric_words: set[str],
+                                wanted_value: Decimal, wanted_unit: str,
+                                expected_direction: str = '') -> bool:
+    for clause in _spoken_clauses(text):
+        if subject not in clause or not any(word in clause for word in metric_words):
+            continue
+        if _NEGATION_RE.search(clause):
+            continue
+        if expected_direction and _direction(clause) != expected_direction:
+            continue
+        amounts = _parse_amounts(clause)
+        for number, unit in amounts:
+            normalized = Decimal(number)
+            if expected_direction == 'down' and normalized > 0:
+                normalized = -normalized
+            elif expected_direction == 'up' and normalized < 0:
+                normalized = abs(normalized)
+            if normalized == wanted_value and unit.replace('％', '%') == wanted_unit:
                 return True
     return False
 
@@ -713,8 +833,6 @@ def _spoken_citation_matches(claim: str, source_text: str, source_page: str,
 def validate_fact_verdicts(summary: str, evidence: str, source_text: str = '',
                            source_page: str = '') -> None:
     """Require a field-for-field match before publishing a decisive verdict."""
-    from src.summary_response import SummaryResponseError
-
     sources = {int(match.group(1)): match.group(2)
                for match in re.finditer(r'^【资料(\d+)】\s*(.+)$', evidence, re.MULTILINE)}
     for line in summary.splitlines():
@@ -723,35 +841,75 @@ def validate_fact_verdicts(summary: str, evidence: str, source_text: str = '',
             continue
         cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
         if len(cells) != 7 or cells[5] not in {'资料支持', '资料相反'}:
-            raise SummaryResponseError('事实核准必须填写口播主张、对象、指标、数值单位、日期、结论和依据七列')
+            raise FactVerdictError(
+                '事实核准必须填写口播主张、对象、指标、数值单位、日期、结论和依据七列',
+                '表格字段不全',
+            )
         claim, subject, metric, spoken_value, date, verdict, _reference = cells
         if (not subject or not metric or not date or not re.search(r'【逐字稿[^】]+】', claim)):
-            raise SummaryResponseError('事实核准缺少可追溯口播、对象、指标或数据日期')
-        cited = [sources.get(int(value), '') for value in re.findall(r'【资料(\d+)】', line)]
-        if not cited:
-            raise SummaryResponseError('事实核准结论缺少同一行外部资料引用')
-        value_match = re.fullmatch(r'([+-]?\d+(?:\.\d+)?)\s*(点|元|%|％)', spoken_value)
-        if not value_match or subject not in claim:
-            raise SummaryResponseError('事实核准的对象、数值和口播主张未对应，请标待核')
-        try:
-            wanted_value = Decimal(value_match.group(1))
-        except InvalidOperation:
-            raise SummaryResponseError('事实核准数值无效') from None
-        wanted_unit = value_match.group(2).replace('％', '%')
+            raise FactVerdictError(
+                '事实核准缺少可追溯口播、对象、指标或数据日期',
+                '口播引用或字段不全',
+            )
+        cited_ids = [int(value) for value in re.findall(r'【资料(\d+)】', line)]
+        if not cited_ids:
+            raise FactVerdictError(
+                '事实核准结论缺少同一行外部资料引用',
+                '缺少外部资料引用',
+            )
+        if any(index not in sources for index in cited_ids):
+            raise FactVerdictError(
+                '事实核准结论引用了不存在的外部资料编号',
+                '外部资料编号不存在',
+            )
+        cited = [sources[index] for index in cited_ids]
+        parsed_value = _parse_single_amount(spoken_value)
+        if parsed_value is None:
+            raise FactVerdictError(
+                '事实核准的数值或单位格式无效，请标待核',
+                '口播数值或单位格式无效',
+            )
+        wanted_value, wanted_unit = parsed_value
+        if subject not in claim:
+            raise FactVerdictError(
+                '事实核准的对象与口播主张未对应，请标待核',
+                '对象与口播主张不符',
+            )
         spoken_claim = re.sub(r'【(?:逐字稿|画面)[^】]*】', '', claim)
-        claim_amounts = re.findall(r'([+-]?\d+(?:\.\d+)?)\s*(点|元|%|％)', spoken_claim)
-        if not any(Decimal(number) == wanted_value and unit.replace('％', '%') == wanted_unit
-                   for number, unit in claim_amounts):
-            raise SummaryResponseError('事实核准的对象、数值和口播主张未对应，请标待核')
+        metric_words = _metric_words(metric)
+        if not metric_words:
+            raise FactVerdictError(
+                '事实核准的指标无法对应，请标待核',
+                '口播指标无法对应结构化行情',
+            )
+        claim_direction = _value_direction(spoken_claim, wanted_value, metric)
+        if metric == '涨跌幅' and not claim_direction:
+            raise FactVerdictError(
+                '事实核准缺少涨跌方向，请标待核',
+                '口播缺少涨跌方向',
+            )
+        if not _fields_share_spoken_clause(
+                spoken_claim, subject, metric_words, wanted_value, wanted_unit,
+                claim_direction):
+            raise FactVerdictError(
+                '口播主张未对应：对象、指标、数值和单位未在同一句，请标待核',
+                '口播句未同时支持对象、指标、数值和单位',
+            )
         if source_text and not _spoken_citation_matches(
                 claim, source_text, source_page, subject, metric, wanted_value, wanted_unit):
-            raise SummaryResponseError('口播位置与主张不符，请标待核')
+            raise FactVerdictError(
+                '口播位置的对象、指标、数值或单位与主张不符，请标待核',
+                '口播内容与主张不符',
+            )
         metric_name = ('收盘' if metric in ('收盘', '收盘价') else
                        '接口返回价' if metric in ('盘中价', '盘中价格', '接口返回价') else
                        '涨跌幅' if metric == '涨跌幅' else '')
         date_match = re.search(r'20\d{2}[-/]?\d{2}[-/]?\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?', date)
         if not metric_name or not date_match:
-            raise SummaryResponseError('事实核准指标或数据日期无法对应结构化行情，请标待核')
+            raise FactVerdictError(
+                '事实核准指标或数据日期无法对应结构化行情，请标待核',
+                '指标或日期无法对应结构化行情',
+            )
         wanted_date = re.sub(r'[-/ T:]', '', date_match.group())
         matched = False
         for source in cited:
@@ -778,14 +936,35 @@ def validate_fact_verdicts(summary: str, evidence: str, source_text: str = '',
                 matched = True
                 break
         if not matched:
-            raise SummaryResponseError('事实核准的对象、指标、单位、日期或数值与资料不符，请标待核')
+            source_names = {
+                item.split(' | ', 2)[1].split(' (', 1)[0]
+                for item in cited if item.startswith('Tushare | ') and item.count(' | ') >= 2
+            }
+            source_dates = {
+                re.sub(r'[-/ T:]', '', match.group(1))
+                for item in cited
+                if (match := re.search(r'(?:交易日|行情时间)\s*(20\d{2}[-/]?\d{2}[-/]?\d{2}'
+                                       r'(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)', item))
+            }
+            if not any(subject in (name, name + '指数') for name in source_names):
+                raise FactVerdictError(
+                    '资料不符：资料对象与口播对象不一致，请标待核',
+                    '资料对象与口播不符',
+                )
+            if source_dates and wanted_date not in source_dates:
+                raise FactVerdictError(
+                    '资料不符：资料日期与口播主张不一致，请标待核',
+                    '资料日期与口播不符',
+                )
+            raise FactVerdictError(
+                '资料不符：指标、数值或单位与口播主张不一致，请标待核',
+                '资料指标、数值或单位不符',
+            )
 
 
 def downgrade_invalid_fact_verdicts(summary: str, evidence: str,
                                     source_text: str = '', source_page: str = '') -> tuple[str, bool]:
     """Downgrade only invalid decisive rows; keep the rest of the summary."""
-    from src.summary_response import SummaryResponseError
-
     available = {int(value) for value in re.findall(r'^【资料(\d+)】', evidence, re.MULTILINE)}
     lines = []
     changed = False
@@ -794,15 +973,12 @@ def downgrade_invalid_fact_verdicts(summary: str, evidence: str,
         if verdict:
             try:
                 validate_fact_verdicts(line, evidence, source_text, source_page)
-            except SummaryResponseError as error:
+            except FactVerdictError as error:
                 line = line[:verdict.start(1)] + '待核' + line[verdict.end(1):]
                 line = re.sub(r'【资料(\d+)】',
                               lambda match: match.group() if int(match.group(1)) in available else '（来源待核）',
                               line)
-                reason = ('口播位置与主张不符' if '口播位置' in str(error) else
-                          '资料编号不存在' if '外部资料引用' in str(error) or '资料编号' in str(error) else
-                          '表格字段不全' if '七列' in str(error) or '缺少可追溯' in str(error) else
-                          '对象、指标、数值、单位或日期不符')
+                reason = error.reason
                 if line.rstrip().endswith('|'):
                     at = line.rfind('|')
                     line = line[:at] + f'（待核原因：{reason}） ' + line[at:]
@@ -813,7 +989,85 @@ def downgrade_invalid_fact_verdicts(summary: str, evidence: str,
     return ''.join(lines), changed
 
 
-def add_fact_check_coverage(summary: str) -> str:
+def _numeric_speech_positions(source_text: str) -> set[tuple[str, str]]:
+    index = build_time_index(source_text)
+    return {
+        (line.page, line.start)
+        for line in index.speech_lines
+        if _parse_amounts(line.text)
+    }
+
+
+def _listed_fact_positions(rows: list[list[str]], source_text: str) -> set[tuple[str, str]]:
+    index = build_time_index(source_text)
+    pages_by_stamp: dict[str, set[str]] = {}
+    for line in index.speech_lines:
+        pages_by_stamp.setdefault(line.start, set()).add(line.page)
+    listed = set()
+    for row in rows:
+        for page, stamp in re.findall(
+                r'【逐字稿\s+(?:(?:P0*(\d+)\s+))?(\d{2}:\d{2}:\d{2})',
+                row[0]):
+            if page:
+                listed.add((page.lstrip('0') or '0', stamp))
+                continue
+            candidates = pages_by_stamp.get(stamp, set())
+            if len(candidates) == 1:
+                listed.add((next(iter(candidates)), stamp))
+    return listed
+
+
+def _spoken_metric(text: str) -> str:
+    if any(word in text for word in ('收盘', '收盘价', '收在', '收报', '报收')):
+        return '收盘'
+    if any(word in text for word in ('涨跌幅', '涨幅', '跌幅', '上涨', '下跌', '涨了', '跌了')):
+        return '涨跌幅'
+    if any(word in text for word in ('盘中', '盘中价', '现价', '价格', '成交价')):
+        return '盘中价'
+    return '指标待核对'
+
+
+def _missing_numeric_fact_rows(source_text: str,
+                               listed: set[tuple[str, str]]) -> list[str]:
+    rows = []
+    index = build_time_index(source_text)
+    for line in index.speech_lines:
+        key = (line.page, line.start)
+        amounts = _parse_amounts(line.text)
+        if key in listed or not amounts:
+            continue
+        number, unit = amounts[0]
+        candidates = _candidates(line.text, 1)
+        subject = candidates[0][0] if candidates else '对象待核对'
+        metric = _spoken_metric(line.text)
+        value = format(number.normalize(), 'f') + unit
+        citation = f'【逐字稿 {f"P{line.page} " if line.page else ""}{line.start}】'
+        claim = re.sub(r'\|', '｜', line.text).strip() + citation
+        rows.append(f'| {claim} | {subject} | {metric} | {value} | 日期待核对 | '
+                    '待核 | 未进行外部核准 |')
+    return rows
+
+
+def _insert_fact_rows(section: str, rows: list[str]) -> str:
+    if not rows:
+        return section
+    lines = section.splitlines(keepends=True)
+    separator = next((
+        index for index, line in enumerate(lines)
+        if re.match(r'^\s*\|?\s*:?-{3,}', line)
+    ), None)
+    if separator is not None:
+        lines[separator + 1:separator + 1] = [row + '\n' for row in rows]
+        return ''.join(lines)
+    header = (
+        '\n| 口播主张 | 对象 | 指标 | 数值与单位 | 数据日期 | 核准结论 | 依据 |\n'
+        '|---|---|---|---|---|---|---|\n'
+        + '\n'.join(rows) + '\n'
+    )
+    return section.rstrip() + header
+
+
+def add_fact_check_coverage(summary: str, source_text: str = '') -> str:
     """Count only claim rows explicitly listed in the fact-check section."""
     heading = re.search(r'^#{2,3} 观点与数据核准[ \t]*$', summary, re.MULTILINE)
     if not heading:
@@ -821,23 +1075,43 @@ def add_fact_check_coverage(summary: str) -> str:
     next_heading = re.search(r'^#{1,3} ', summary[heading.end():], re.MULTILINE)
     end = heading.end() + next_heading.start() if next_heading else len(summary)
     section = summary[heading.end():end]
-    section = re.sub(r'^本表可核实主张 \d+ 条；已逐字段核准 \d+ 条；待核 \d+ 条。'
-                     r'仅统计本表所列主张。\n*', '', section, flags=re.MULTILINE)
-    rows = []
-    for line in section.splitlines():
-        cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
-        if len(cells) == 7 and cells[5] in {'资料支持', '资料相反', '待核'}:
-            rows.append(cells)
+    section = re.sub(
+        r'^本表(?:可核实)?主张 \d+ 条；已逐字段核准 \d+ 条；待核 \d+ 条(?:；核准率 \d+%)?。'
+        r'(?:仅统计本表所列主张。|仅统计本表所列主张，不代表逐字稿全部观点均已被抽取。)'
+        r'(?:逐字稿检测到 \d+ 个带数值口播时间点，其中 \d+ 个已列入本表。)?\n*',
+        '', section, flags=re.MULTILINE,
+    )
+    def parsed_rows() -> list[list[str]]:
+        result = []
+        for line in section.splitlines():
+            cells = [cell.strip() for cell in line.strip().strip('|').split('|')]
+            if len(cells) == 7 and cells[5] in {'资料支持', '资料相反', '待核'}:
+                result.append(cells)
+        return result
+
+    rows = parsed_rows()
+    numeric = _numeric_speech_positions(source_text) if source_text else set()
+    listed = _listed_fact_positions(rows, source_text) if source_text and rows else set()
+    if source_text:
+        section = _insert_fact_rows(
+            section, _missing_numeric_fact_rows(source_text, listed))
+        rows = parsed_rows()
+        listed = _listed_fact_positions(rows, source_text) if rows else set()
     checked = sum(row[5] in {'资料支持', '资料相反'} for row in rows)
-    scope = (f'\n\n本表可核实主张 {len(rows)} 条；已逐字段核准 {checked} 条；'
-             f'待核 {len(rows) - checked} 条。仅统计本表所列主张。\n')
+    rate = round(checked / len(rows) * 100) if rows else 0
+    numeric_note = ''
+    if numeric:
+        numeric_note = (f'逐字稿检测到 {len(numeric)} 个带数值口播时间点，'
+                        f'其中 {len(numeric & listed)} 个已列入本表。')
+    scope = (f'\n\n本表主张 {len(rows)} 条；已逐字段核准 {checked} 条；'
+             f'待核 {len(rows) - checked} 条；核准率 {rate}%。'
+             '仅统计本表所列主张，不代表逐字稿全部观点均已被抽取。'
+             f'{numeric_note}\n')
     return summary[:heading.end()] + scope + section.lstrip('\n') + summary[end:]
 
 
 def validate_mindmap_sources(branches: list[dict[str, Any]], summary: str, evidence: str) -> None:
     """Reject source markers introduced only by the mind map."""
-    from src.summary_response import SummaryResponseError
-
     summary_ids = set(re.findall(r'【资料\d+】', summary))
     evidence_ids = set(re.findall(r'^【资料\d+】', evidence, re.MULTILINE))
     pending = list(branches)

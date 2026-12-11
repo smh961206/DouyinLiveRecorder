@@ -37,7 +37,7 @@ from src.video_visuals import visual_prompt_excerpt, visual_windows
 
 def _mindmap_material(markdown: str) -> str:
     """Feed thematic summary text, not report scaffolding, to the project model."""
-    skip_sections = ('视频时间总结指引', '一分钟速览', '关键数据卡片', '观点与数据核准',
+    skip_sections = ('视频时间总结指引', '内容时间索引', '一分钟速览', '关键数据卡片', '观点与数据核准',
                      '观点变化追踪', '重点片段', '疑问与待验证清单',
                      '字幕专有名词校对记录', '外部资料来源', '主要内容')
     sections: list[list[str]] = []

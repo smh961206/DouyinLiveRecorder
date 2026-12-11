@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -25,7 +26,8 @@ import httpx
 from src.background_tasks import live_finalizers
 from src.utils import logger
 from src.summary_response import (SummaryGenerationError, SummaryResponseError,
-                                  _mindmap_from_summary, decode_summary_response,
+                                  _SUMMARY_TIME_ERRORS, _mindmap_from_summary,
+                                  decode_summary_response,
                                   normalize_summary_time_refs,
                                   repair_summary_time_refs,
                                   validate_summary_time_refs, video_time_guide)
@@ -71,6 +73,21 @@ def _format_timestamp(seconds: float) -> str:
 
 def _summary_with_video_guide(summary: str, source: str, *, source_page: str = '') -> str:
     return f"{video_time_guide(summary, source, source_page=source_page)}\n\n{summary.strip()}"
+
+
+@dataclass(frozen=True)
+class SummaryValidationContext:
+    task: str
+    fallback_title: str
+    source_text: str
+    fallback_source_text: str
+    visual_text: str
+    previous_video_text: str
+    evidence: str
+    source_page: str
+    attempt: int
+    attempts: int
+    review_path: Path | None
 
 
 _SRT_LINE = re.compile(
@@ -239,6 +256,8 @@ def _fact_check_requirements() -> str:
         '仅当 Tushare 行情的同一对象、指标、数值单位和交易日期逐项匹配时写“资料支持”；'
         '若同对象、指标、单位和日期匹配而数值不同，写“资料相反”；依据格引用【资料编号】。'
         '例如对象“科创50”、指标“收盘”、数值与单位“1000点”、数据日期“2026-12-02”。'
+        '如果本段存在带对象、指标和数值的口播但没有可引用外部资料，也必须为每个这类主张填写一行，'
+        '核准结论写“待核”，依据写“未进行外部核准”；不得把核准表留空。'
         '其他资料、检索摘要或口径日期不符时写“待核”，预测写“主播观点，无法事实核准”；'
         '没有外部资料时注明“未进行外部核准”，不得将模型常识当成证据。'
     )
@@ -461,7 +480,7 @@ def _saved_part_summary_fallback(folder: Path, transcript_pattern: str,
                 text = transcript_path.read_text(encoding='utf-8')
             except OSError:
                 return ''
-        text = re.sub(r'(?m)^## 视频时间总结指引\n\n(?:- [^\n]*\n)+\n', '', text)
+        text = re.sub(r'(?m)^## (?:视频时间总结指引|内容时间索引)\n\n(?:- [^\n]*\n)+\n', '', text)
         text = text.split('\n### 外部资料来源', 1)[0]
         text = re.sub(r'【资料\d+】', '', text).strip()
         parts.append(f'第 {index} 段（{transcript_path.name.removesuffix(transcript_suffix)}）\n{text}')
@@ -623,6 +642,7 @@ def _render_mindmap_png(path: Path, title: str, branches: Any) -> None:
         "markmap:",
         "  theme: classic",
         "  layout: tree",
+        "  wrapWidth: 320",
         "  maxWidth: 320",
         "  colorFreezeLevel: 2",
         "---",
@@ -757,6 +777,7 @@ class LiveTranscriber:
 
     sample_rate = 16_000
     window_seconds = 15
+    window_overlap_seconds = 1.0
     read_seconds = 1
 
     def __init__(
@@ -819,6 +840,7 @@ class LiveTranscriber:
         self.cache_dir = self.output_dir / ".transcription-cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.errors: list[str] = []
+        self.transcription_window_failures: set[int] = set()
         self._stopped = False
         self._stop_event = threading.Event()
         self.replay_process: subprocess.Popen | None = None
@@ -984,6 +1006,10 @@ class LiveTranscriber:
             return
 
         window_bytes = self.sample_rate * 2 * self.window_seconds
+        overlap_bytes = int(self.sample_rate * 2 * self.window_overlap_seconds)
+        step_bytes = window_bytes - overlap_bytes
+        overlap_boundary = overlap_bytes / (self.sample_rate * 2) / 2
+        buffered_min_boundary = 0.0
         buffered = bytearray()
         processed_samples = 0
         segment_index = 0
@@ -1007,16 +1033,27 @@ class LiveTranscriber:
 
                     while len(buffered) >= window_bytes:
                         window = bytes(buffered[:window_bytes])
-                        del buffered[:window_bytes]
-                        self._try_transcribe_window(model, simplify_chinese, window, processed_samples)
-                        processed_samples += window_bytes // 2
+                        del buffered[:step_bytes]
+                        window_start = processed_samples / self.sample_rate
+                        self._try_transcribe_window(
+                            model, simplify_chinese, window, processed_samples,
+                            window_start + buffered_min_boundary if buffered_min_boundary else None,
+                            window_start + self.window_seconds - overlap_boundary,
+                        )
+                        processed_samples += step_bytes // 2
+                        buffered_min_boundary = overlap_boundary
 
                     if segment_limit and segment_bytes >= segment_limit:
                         if buffered:
                             window = bytes(buffered)
                             buffered.clear()
-                            self._try_transcribe_window(model, simplify_chinese, window, processed_samples)
+                            window_start = processed_samples / self.sample_rate
+                            self._try_transcribe_window(
+                                model, simplify_chinese, window, processed_samples,
+                                window_start + buffered_min_boundary if buffered_min_boundary else None,
+                            )
                             processed_samples += len(window) // 2
+                        buffered_min_boundary = 0.0
                         current_wave.close()
                         self._queue_completed_segment(segment_index, self._segment_audio_path(segment_index))
                         segment_index += 1
@@ -1026,7 +1063,11 @@ class LiveTranscriber:
             if buffered:
                 window = bytes(buffered)
                 buffered.clear()
-                self._try_transcribe_window(model, simplify_chinese, window, processed_samples)
+                window_start = processed_samples / self.sample_rate
+                self._try_transcribe_window(
+                    model, simplify_chinese, window, processed_samples,
+                    window_start + buffered_min_boundary if buffered_min_boundary else None,
+                )
                 processed_samples += len(window) // 2
             self.captured_audio_seconds = processed_samples / self.sample_rate
         except Exception as exc:
@@ -1104,23 +1145,37 @@ class LiveTranscriber:
             if chunk is None:
                 break
 
-    def _try_transcribe_window(self, model: Any, simplify_chinese: Any, pcm_bytes: bytes, sample_offset: int) -> None:
+    def _try_transcribe_window(self, model: Any, simplify_chinese: Any, pcm_bytes: bytes,
+                               sample_offset: int, minimum_start: float | None = None,
+                               maximum_start: float | None = None) -> None:
         try:
             if self.speech_separator:
                 failed_before = self.speech_separator.failed
                 pcm_bytes = self.speech_separator.process_pcm(pcm_bytes, self.sample_rate)
                 if not failed_before and self.speech_separator.failed:
                     self.errors.append('语音/歌曲分离失败；该场次回退原始音频识别，请检查转写日志和模型依赖')
-            self._transcribe_window(model, simplify_chinese, pcm_bytes, sample_offset)
+            self._transcribe_window(
+                model, simplify_chinese, pcm_bytes, sample_offset,
+                minimum_start=minimum_start, maximum_start=maximum_start,
+            )
         except Exception as exc:
             # 原始分段音频继续保存，分段复核仍可恢复该窗口的文字。
             timestamp = _format_timestamp(sample_offset / self.sample_rate)
             reason = f'{type(exc).__name__}: {str(exc)[:300]}'
+            segment_index = (
+                int(sample_offset / self.sample_rate // self.segment_seconds)
+                if self.segment_seconds else 0
+            )
+            failures = getattr(self, 'transcription_window_failures', set())
+            failures.add(segment_index)
+            self.transcription_window_failures = failures
             self.errors.append(f'实时转写窗口失败：{timestamp}，原因：{reason}；保留音频待复核')
             logger.warning('直播单个转写窗口失败，继续后续音频（{}，{}，原因：{}）',
                            self.anchor_name, timestamp, reason)
 
-    def _transcribe_window(self, model: Any, simplify_chinese: Any, pcm_bytes: bytes, sample_offset: int) -> None:
+    def _transcribe_window(self, model: Any, simplify_chinese: Any, pcm_bytes: bytes,
+                           sample_offset: int, minimum_start: float | None = None,
+                           maximum_start: float | None = None) -> None:
         import numpy as np
 
         audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
@@ -1141,6 +1196,11 @@ class LiveTranscriber:
                 continue
             start = window_start + float(segment.start)
             end = window_start + float(segment.end)
+            midpoint = (start + end) / 2
+            if minimum_start is not None and midpoint < minimum_start:
+                continue
+            if maximum_start is not None and midpoint >= maximum_start:
+                continue
             line = self._make_transcript_line(start, end, text)
             segment_index = int(start // self.segment_seconds) if self.segment_seconds else 0
             with self.transcript_lock, self.segment_lock:
@@ -1201,7 +1261,7 @@ class LiveTranscriber:
                         str(transcription_path),
                         language=self.language,
                         vad_filter=True,
-                        condition_on_previous_text=True,
+                        condition_on_previous_text=False,
                         beam_size=5,
                         hotwords=", ".join(self.hotwords) or None,
                     )
@@ -1216,6 +1276,7 @@ class LiveTranscriber:
                     ]
                     if refined_lines:
                         self._replace_transcript_segment(segment_index, refined_lines)
+                        getattr(self, 'transcription_window_failures', set()).discard(segment_index)
                 except Exception as exc:
                     self.errors.append(f"第 {segment_index + 1} 段复核失败：{exc}")
                     logger.exception("Offline transcript refinement failed")
@@ -1279,6 +1340,26 @@ class LiveTranscriber:
             finally:
                 self.summary_queue.task_done()
 
+    def _segment_transcript_document(
+        self, segment_index: int, transcript: str, *, final: bool | None = None,
+    ) -> tuple[Path, str]:
+        start_seconds = segment_index * self.segment_seconds if self.segment_seconds else 0
+        if final is None:
+            final = segment_index in self.final_segments
+        end_seconds = ((segment_index + 1) * self.segment_seconds
+                       if self.segment_seconds and not final else None)
+        segment_started_at = self.started_at + datetime.timedelta(seconds=start_seconds)
+        segment_name = f"{self.anchor_name}_{segment_started_at:%Y-%m-%d_%H-%M-%S}"
+        if end_seconds is None:
+            time_range = f"{_format_timestamp(start_seconds)} 起至下播"
+        else:
+            time_range = f"{_format_timestamp(start_seconds)} 至 {_format_timestamp(end_seconds)}"
+        transcript_path = self.output_dir / f"{segment_name}_逐段逐字稿.md"
+        content = (
+            f"# {self.anchor_name} 直播分段逐字稿\n\n- 时间范围：{time_range}\n\n{transcript}"
+        )
+        return transcript_path, content
+
     def _summarize_segment(self, segment_index: int, transcript: str) -> None:
         start_seconds = segment_index * self.segment_seconds if self.segment_seconds else 0
         end_seconds = ((segment_index + 1) * self.segment_seconds
@@ -1290,11 +1371,10 @@ class LiveTranscriber:
             time_range = f"{_format_timestamp(start_seconds)} 起至下播"
         else:
             time_range = f"{_format_timestamp(start_seconds)} 至 {_format_timestamp(end_seconds)}"
-        transcript_path = self.output_dir / f"{segment_name}_逐段逐字稿.md"
-        transcript_path.write_text(
-            f"# {self.anchor_name} 直播分段逐字稿\n\n- 时间范围：{time_range}\n\n{transcript}",
-            encoding="utf-8",
+        transcript_path, transcript_content = self._segment_transcript_document(
+            segment_index, transcript,
         )
+        transcript_path.write_text(transcript_content, encoding="utf-8")
         if not self.api_key:
             return
         visual_text = self._live_segment_visuals(
@@ -1352,6 +1432,110 @@ class LiveTranscriber:
             elif self.on_segment_ready:
                 logger.warning("直播分段附件未就绪，暂未推送（{}，第 {} 段）", self.anchor_name, segment_index + 1)
 
+    def _segment_outputs_complete(self, segment_index: int) -> bool:
+        start_seconds = segment_index * self.segment_seconds if self.segment_seconds else 0
+        segment_started_at = self.started_at + datetime.timedelta(seconds=start_seconds)
+        segment_name = f"{self.anchor_name}_{segment_started_at:%Y-%m-%d_%H-%M-%S}"
+        summary_path = self.output_dir / f"{segment_name}_逐段总结.md"
+        required = (
+            self.output_dir / f"{segment_name}_逐段逐字稿.md",
+            summary_path,
+            summary_path.with_suffix(".png"),
+            self.output_dir / f"{segment_name}_逐段思维导图.png",
+        )
+        return all(path.is_file() for path in required)
+
+    def _finalize_summary_result(
+        self,
+        summary: str,
+        title: str,
+        branches: Any,
+        context: SummaryValidationContext,
+    ) -> tuple[str, str, Any]:
+        """Validate one decoded model result before any file or channel receives it."""
+        if context.review_path is not None and '观点与数据核准' not in summary:
+            summary += '\n\n## 观点与数据核准\n\n未获得可逐字段核准的结论，相关说法待核。'
+        has_timed_source = bool(re.search(
+            r'^-\s+\*\*\d{2}:\d{2}:\d{2}', context.source_text, re.MULTILINE))
+        try:
+            _validate_video_summary_sections(
+                summary, context.task, context.fallback_title,
+                bool(context.previous_video_text.strip()), has_timed_source,
+            )
+        except SummaryResponseError as error:
+            missing_focus = (str(error) == '视频总结栏目不完整'
+                             and '重点片段' not in summary
+                             and all(name in summary for name in (
+                                 '一分钟速览', '关键数据卡片', '观点变化追踪',
+                                 '疑问与待验证清单', '字幕专有名词校对记录')))
+            if not (context.fallback_source_text.strip() and has_timed_source
+                    and ('视频重点片段' in str(error) or missing_focus)):
+                raise
+            repaired = _repair_merged_video_focus(
+                summary, context.source_text, context.fallback_source_text)
+            if repaired == summary:
+                raise
+            summary = repaired
+            _validate_video_summary_sections(
+                summary, context.task, context.fallback_title,
+                bool(context.previous_video_text.strip()), has_timed_source,
+            )
+            logger.warning('整条视频重点片段已从分 P 已核验引用补齐（{}）',
+                           context.fallback_title)
+        try:
+            _validate_previous_video_refs(summary, context.previous_video_text)
+        except SummaryResponseError:
+            if not context.previous_video_text.strip():
+                raise
+            summary = _repair_previous_video_refs(
+                summary, context.previous_video_text)
+            _validate_previous_video_refs(summary, context.previous_video_text)
+            logger.warning('上期视频时间引用无来源（{}）；无效引用已标待核对',
+                           context.fallback_title)
+        summary, downgraded = downgrade_invalid_fact_verdicts(
+            summary, context.evidence, context.source_text, context.source_page)
+        if downgraded:
+            branches = _mindmap_from_summary(summary, title)
+            logger.warning('核准表存在来源或字段不符的结论，已降为待核（{}）',
+                           context.fallback_title)
+        validate_mindmap_sources(branches, summary, context.evidence)
+        validate_fact_verdicts(
+            summary, context.evidence, context.source_text, context.source_page)
+        summary = normalize_summary_time_refs(
+            summary, context.source_text, context.visual_text, context.source_page)
+        try:
+            validate_summary_time_refs(
+                summary, context.source_text, context.visual_text, context.source_page)
+        except SummaryResponseError:
+            if context.attempt + 1 != context.attempts:
+                raise
+            summary = repair_summary_time_refs(
+                summary, context.source_text, context.visual_text, context.source_page)
+            validate_summary_time_refs(
+                summary, context.source_text, context.visual_text, context.source_page)
+            logger.warning('总结时间引用未能通过重试校验（{}）；无效时间点已标待核对',
+                           context.fallback_title)
+        if context.fallback_source_text.strip() and has_timed_source:
+            try:
+                _validate_video_summary_sections(
+                    summary, context.task, context.fallback_title,
+                    bool(context.previous_video_text.strip()), has_timed_source,
+                )
+            except SummaryResponseError:
+                repaired = _repair_merged_video_focus(
+                    summary, context.source_text, context.fallback_source_text)
+                if repaired == summary:
+                    raise
+                summary = repaired
+                _validate_video_summary_sections(
+                    summary, context.task, context.fallback_title,
+                    bool(context.previous_video_text.strip()), has_timed_source,
+                )
+                logger.warning('时间引用修正后已从分 P 恢复可核验的重点片段（{}）',
+                               context.fallback_title)
+        summary = add_fact_check_coverage(summary, context.source_text)
+        return append_evidence_sources(summary, context.evidence), title, branches
+
     def _request_summary_and_mindmap(
         self,
         task: str,
@@ -1403,6 +1587,7 @@ class LiveTranscriber:
         last_reason = '总结未完成'
         page_match = re.search(r'(?<![A-Za-z0-9])P(\d+)(?!\d)', fallback_title)
         source_page = page_match.group(1) if page_match else review_page
+        repairable_result = None
         for attempt in range(attempts):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1429,7 +1614,8 @@ class LiveTranscriber:
                 )
             if re.search(r'^-\s+\*\*\d{2}:\d{2}:\d{2}', source_text, re.MULTILINE):
                 attempt_task += (
-                    ' 总结按主要主题设置简短的 Markdown 二级标题；每个主题需在相关内容中分别引用'
+                    ' 总结按主要主题设置简短的 Markdown 二级标题；每个主题的关键结论需引用一个原始逐字稿行起点，'
+                    '并在相关内容中分别引用'
                     '该主题首条语音起点和末条语音终点的原始逐字稿时间，以便生成真实片段起止时间。引用格式为'
                     '【逐字稿 P1 00:00:00】【逐字稿 P1 00:00:00】（单 P 可省略 P）；'
                     '结束时间必须采用该主题最后一条相关语音行的终点，不得用下一主题起点或整段视频终点代替。'
@@ -1448,6 +1634,7 @@ class LiveTranscriber:
                 user_content = [{"type": "text", "text": response_prompt}]
                 user_content.extend({"type": "image_url", "image_url": {"url": url}} for url in active_images[:8])
             retryable = True
+            decoded_result = None
             try:
                 request_body = {
                     "model": self.api_model,
@@ -1479,66 +1666,34 @@ class LiveTranscriber:
                     payload,
                     fallback_title,
                     require_mindmap=_require_mindmap,
+                    allow_mindmap_fallback=_require_mindmap and attempt + 1 == attempts,
                     on_mindmap_fallback=lambda: logger.warning(
                         '总结模型未返回有效思维导图，已根据总结正文生成兜底图（{}）', fallback_title),
                 )
-                if review_path is not None and '观点与数据核准' not in summary:
-                    summary += '\n\n## 观点与数据核准\n\n未获得可逐字段核准的结论，相关说法待核。'
-                has_timed_source = bool(re.search(
-                    r'^-\s+\*\*\d{2}:\d{2}:\d{2}', source_text, re.MULTILINE))
-                try:
-                    _validate_video_summary_sections(
-                        summary, task, fallback_title,
-                        bool(previous_video_text.strip()), has_timed_source,
-                    )
-                except SummaryResponseError as error:
-                    missing_focus = (str(error) == '视频总结栏目不完整'
-                                     and '重点片段' not in summary
-                                     and all(name in summary for name in (
-                                         '一分钟速览', '关键数据卡片', '观点变化追踪',
-                                         '疑问与待验证清单', '字幕专有名词校对记录')))
-                    if not (fallback_source_text.strip() and has_timed_source
-                            and ('视频重点片段' in str(error) or missing_focus)):
-                        raise
-                    repaired = _repair_merged_video_focus(summary, source_text, fallback_source_text)
-                    if repaired == summary:
-                        raise
-                    summary = repaired
-                    _validate_video_summary_sections(
-                        summary, task, fallback_title,
-                        bool(previous_video_text.strip()), has_timed_source,
-                    )
-                    logger.warning('整条视频重点片段已从分 P 已核验引用补齐（{}）', fallback_title)
-                try:
-                    _validate_previous_video_refs(summary, previous_video_text)
-                except SummaryResponseError:
-                    if not previous_video_text.strip():
-                        raise
-                    summary = _repair_previous_video_refs(summary, previous_video_text)
-                    _validate_previous_video_refs(summary, previous_video_text)
-                    logger.warning('上期视频时间引用无来源（{}）；无效引用已标待核对', fallback_title)
-                summary, downgraded = downgrade_invalid_fact_verdicts(
-                    summary, evidence, source_text, source_page)
-                if downgraded:
-                    branches = _mindmap_from_summary(summary, title)
-                    logger.warning('核准表存在来源或字段不符的结论，已降为待核（{}）', fallback_title)
-                validate_mindmap_sources(branches, summary, evidence)
-                validate_fact_verdicts(summary, evidence, source_text, source_page)
-                summary = normalize_summary_time_refs(summary, source_text, visual_text, source_page)
-                try:
-                    validate_summary_time_refs(summary, source_text, visual_text, source_page)
-                except SummaryResponseError:
-                    if attempt + 1 != attempts:
-                        raise
-                    # All attempts produced invalid playback positions. Retain the
-                    # content with uncertainty markers instead of publishing fake citations.
-                    summary = repair_summary_time_refs(summary, source_text, visual_text, source_page)
-                    validate_summary_time_refs(summary, source_text, visual_text, source_page)
-                    logger.warning('总结时间引用未能通过重试校验（{}）；无效时间点已标待核对', fallback_title)
-                summary = add_fact_check_coverage(summary)
-                return append_evidence_sources(summary, evidence), title, branches
+                decoded_result = (summary, title, branches)
+                return self._finalize_summary_result(
+                    summary,
+                    title,
+                    branches,
+                    SummaryValidationContext(
+                        task=task,
+                        fallback_title=fallback_title,
+                        source_text=source_text,
+                        fallback_source_text=fallback_source_text,
+                        visual_text=visual_text,
+                        previous_video_text=previous_video_text,
+                        evidence=evidence,
+                        source_page=source_page,
+                        attempt=attempt,
+                        attempts=attempts,
+                        review_path=review_path,
+                    ),
+                )
             except SummaryResponseError as error:
                 last_reason = str(error)
+                if decoded_result is not None and last_reason in _SUMMARY_TIME_ERRORS:
+                    # 后续请求可能只返回坏 JSON；保留此完整结果，待重试结束后修正引用。
+                    repairable_result = decoded_result
             except httpx.HTTPStatusError as error:
                 code = error.response.status_code
                 last_reason = f'接口返回 HTTP {code}'
@@ -1567,6 +1722,33 @@ class LiveTranscriber:
                 break
             logger.warning('总结本次未完成（{}）：{}；进行第 {}/{} 次尝试，其他任务继续',
                            fallback_title, last_reason, attempt + 2, attempts)
+        if repairable_result is not None and time.monotonic() < deadline:
+            summary, title, branches = repairable_result
+            try:
+                recovered = self._finalize_summary_result(
+                    summary,
+                    title,
+                    branches,
+                    SummaryValidationContext(
+                        task=task,
+                        fallback_title=fallback_title,
+                        source_text=source_text,
+                        fallback_source_text=fallback_source_text,
+                        visual_text=visual_text,
+                        previous_video_text=previous_video_text,
+                        evidence=evidence,
+                        source_page=source_page,
+                        attempt=attempts - 1,
+                        attempts=attempts,
+                        review_path=review_path,
+                    ),
+                )
+            except SummaryResponseError as error:
+                last_reason = str(error)
+            else:
+                logger.warning('后续总结响应未完成，已复用最近一次完整结果并修正时间引用（{}）',
+                               fallback_title)
+                return recovered
         if (time.monotonic() < deadline and fallback_source_text.strip() and '视频' not in fallback_title
                 and len(fallback_source_text) > 8000
                 and ('长度上限' in last_reason or 'JSON' in last_reason)):
@@ -1629,7 +1811,7 @@ class LiveTranscriber:
             task, title, source_text=source, summary_chars=summary_chars,
             fallback_source_text='\n\n'.join(notes), visual_text=visual_text,
             previous_video_text=previous_video_text, _enrich=False,
-            _json_retries=0, _allow_chunk_fallback=False,
+            _json_retries=1, _allow_chunk_fallback=False,
             _require_mindmap=require_mindmap,
             _deadline=deadline,
         )
@@ -1685,6 +1867,7 @@ class LiveTranscriber:
         notify_part_pages: set[int] | None = None,
         speech_music_separation: bool = True,
         speech_music_model: str = 'mlx-community/Cocktail-Fork-MRX',
+        force_retranscribe: bool = False,
     ) -> None:
         """Backward-compatible wrapper for a single-part downloaded video."""
         cls.process_recorded_video_parts(
@@ -1706,6 +1889,7 @@ class LiveTranscriber:
             notify_part_pages=notify_part_pages,
             speech_music_separation=speech_music_separation,
             speech_music_model=speech_music_model,
+            force_retranscribe=force_retranscribe,
         )
 
     @classmethod
@@ -1714,6 +1898,7 @@ class LiveTranscriber:
         anchor_name: str, model_name: str, language: str, hotwords: list[str],
         speech_music_separation: bool = True,
         speech_music_model: str = 'mlx-community/Cocktail-Fork-MRX',
+        force_retranscribe: bool = False,
     ) -> bool:
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
@@ -1722,7 +1907,10 @@ class LiveTranscriber:
         converter = None
         speech_separator = SpeechMusicSeparator(speech_music_model) if speech_music_separation else None
         merged_path = output_path / '视频逐字稿.md'
-        with merged_path.open('w', encoding='utf-8') as merged:
+        merged_working = output_path / '.视频逐字稿.rebuild.md'
+        pending_outputs: list[tuple[Path, Path, Path]] = []
+        pending_audio: list[Path] = []
+        with merged_working.open('w', encoding='utf-8') as merged:
             merged.write(f'# {anchor_name} 视频逐字稿\n\n'
                          '以下内容按视频分 P 顺序排列，各 P 的时间戳从该 P 起始处计算。\n\n')
             merged.flush()
@@ -1734,8 +1922,9 @@ class LiveTranscriber:
                 source = audio or video
                 path = output_path / f'P{page:03d}_视频逐字稿.md'
                 incomplete = path.with_suffix('.md.inprogress')
+                working = output_path / f'.{path.stem}.rebuild.md'
                 body = ''
-                if path.is_file() and not incomplete.exists():
+                if path.is_file() and not incomplete.exists() and not force_retranscribe:
                     saved = path.read_text(encoding='utf-8').split('\n\n', 2)
                     if len(saved) == 3:
                         body = saved[2].strip()
@@ -1756,7 +1945,7 @@ class LiveTranscriber:
                     raise FileNotFoundError(f'P{page} 音频/视频与完整逐字稿均不存在')
                 # 标记先于覆盖操作落盘。异常或进程中断时保留，重试只重转当前未完成 P。
                 incomplete.write_text('转写中；本 P 未完整结束，重试时重新转写。\n', encoding='utf-8')
-                with path.open('w', encoding='utf-8') as transcript:
+                with working.open('w', encoding='utf-8') as transcript:
                     transcript.write(f"# {anchor_name} P{page} 逐字稿：{title}\n\n"
                                      f"- 视频文件：{video.name if video else f'P{page:03d}_投稿视频'}\n"
                                      f"- 时间戳：本 P 内相对时间\n\n")
@@ -1776,7 +1965,8 @@ class LiveTranscriber:
                         nonlocal count
                         segments, _ = model.transcribe(
                             str(audio_path), language=language.strip() or None, vad_filter=True,
-                            condition_on_previous_text=True, beam_size=5, hotwords=', '.join(hotwords) or None,
+                            condition_on_previous_text=False, beam_size=5,
+                            hotwords=', '.join(hotwords) or None,
                         )
                         for segment in segments:
                             start, end = float(segment.start), float(segment.end)
@@ -1882,11 +2072,35 @@ class LiveTranscriber:
                         merged.flush()
                 merged.write('\n')
                 merged.flush()
-                incomplete.unlink()
+                pending_outputs.append((working, path, incomplete))
                 if audio and audio != video:
-                    audio.unlink(missing_ok=True)
+                    pending_audio.append(audio)
                 logger.info('B站视频本 P 转写完成（{}，P{}，{} 条）', anchor_name, page, count)
 
+        backup = Path(tempfile.mkdtemp(prefix='.video-asr-commit-', dir=output_path))
+        try:
+            targets = [path for _, path, _ in pending_outputs] + [merged_path]
+            for target in targets:
+                if target.is_file():
+                    shutil.copy2(target, backup / target.name)
+            try:
+                for working, target, incomplete in pending_outputs:
+                    working.replace(target)
+                merged_working.replace(merged_path)
+            except Exception:
+                for target in targets:
+                    saved = backup / target.name
+                    if saved.is_file():
+                        saved.replace(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                raise
+            for _, _, incomplete in pending_outputs:
+                incomplete.unlink(missing_ok=True)
+            for audio_path in pending_audio:
+                audio_path.unlink(missing_ok=True)
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
         return True
 
     @classmethod
@@ -1909,6 +2123,7 @@ class LiveTranscriber:
         parts_only: bool = False,
         speech_music_separation: bool = True,
         speech_music_model: str = 'mlx-community/Cocktail-Fork-MRX',
+        force_retranscribe: bool = False,
     ) -> bool:
         """Process each multipart part, then produce a final result from the ordered merged transcript."""
         output_path = Path(output_dir)
@@ -1922,6 +2137,7 @@ class LiveTranscriber:
                     model_name=model_name, language=language, hotwords=hotwords,
                     speech_music_separation=speech_music_separation,
                     speech_music_model=speech_music_model,
+                    force_retranscribe=force_retranscribe,
                 )
             ordered_parts = sorted(video_parts, key=lambda part: int(part.get("page") or 0))
             is_multipart = len(ordered_parts) > 1 or parts_only
@@ -2312,9 +2528,11 @@ class LiveTranscriber:
         finally:
             try:
                 transcript_ready = self.transcript_path.is_file() and self.transcript_path.stat().st_size > len(self.transcript_header.encode('utf-8'))
-                transcript_ready = transcript_ready and self.recording_coverage_ok
+                failed_windows = getattr(self, 'transcription_window_failures', set())
+                transcript_ready = transcript_ready and self.recording_coverage_ok and not failed_windows
                 self._emit_stage('转写', '完成' if transcript_ready else '失败',
-                                 '逐字稿已保存' if transcript_ready else '录制音频未完整转写，请查看转写状态')
+                                 '逐字稿已保存' if transcript_ready else
+                                 f'仍有 {len(failed_windows)} 个分段未完成转写，请查看转写状态')
                 summary_ready = self.recording_coverage_ok and self.summary_complete
                 self._emit_stage('总结', '完成' if summary_ready else '失败',
                                  '整场总结已保存' if summary_ready else '整场总结未生成，请查看转写状态')
@@ -2410,6 +2628,146 @@ class LiveTranscriber:
             except OSError:
                 return ''
 
+    def _transcribe_recorded_segment(self, model: Any, simplify: Any,
+                                     sources: list[tuple[Path, float, float]],
+                                     segment_index: int, block_seconds: int,
+                                     recorded_seconds: float) -> list[str]:
+        start = segment_index * block_seconds
+        end = min(recorded_seconds, start + block_seconds)
+        lines = []
+        for source, source_start, duration in sources:
+            overlap_start = max(start, source_start)
+            overlap_end = min(end, source_start + duration)
+            if overlap_end - overlap_start < 0.05:
+                continue
+            with tempfile.TemporaryDirectory(prefix='live-asr-') as tmp:
+                audio_path = Path(tmp) / 'audio.wav'
+                transcription_path = audio_path
+                subprocess.run(
+                    ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+                     '-ss', str(overlap_start - source_start), '-i', str(source),
+                     '-t', str(overlap_end - overlap_start), '-vn', '-ac', '1',
+                     '-ar', str(self.sample_rate), str(audio_path)],
+                    capture_output=True, timeout=max(120, int(overlap_end - overlap_start) * 2), check=True,
+                )
+                try:
+                    failed_before = self.speech_separator.failed if self.speech_separator else False
+                    transcription_path = (self.speech_separator.process_file(audio_path)
+                                          if self.speech_separator else audio_path)
+                    if (self.speech_separator and not failed_before
+                            and self.speech_separator.failed):
+                        self.errors.append('语音/歌曲分离失败；录制文件补转写回退原始音频')
+                    segments, _ = model.transcribe(
+                        str(transcription_path), language=self.language, vad_filter=True,
+                        condition_on_previous_text=False, beam_size=5,
+                        hotwords=', '.join(self.hotwords) or None,
+                    )
+                    lines.extend(self._make_transcript_line(
+                        overlap_start + float(part.start), overlap_start + float(part.end),
+                        simplify.convert(part.text.strip()),
+                    ) for part in segments if part.text.strip())
+                finally:
+                    if transcription_path != audio_path:
+                        transcription_path.unlink(missing_ok=True)
+        return lines
+
+    def _commit_retranscribed_segments(self, transcribed: dict[int, list[str]],
+                                       final_flags: dict[int, bool]) -> None:
+        """Publish a complete retranscription as one rollback-capable transaction."""
+        stage = Path(tempfile.mkdtemp(prefix='.retranscribe-stage-', dir=self.output_dir))
+        backup = stage / 'backup'
+        staged = stage / 'files'
+        backup.mkdir()
+        staged.mkdir()
+        targets = [self.transcript_path]
+        try:
+            new_lines = dict(self.segment_lines)
+            for index, lines in transcribed.items():
+                new_lines[index] = lines
+                transcript_path, content = self._segment_transcript_document(
+                    index, ''.join(lines), final=final_flags[index],
+                )
+                staged_path = staged / transcript_path.name
+                staged_path.write_text(content, encoding='utf-8')
+                targets.append(transcript_path)
+            merged_content = self.transcript_header + ''.join(
+                line for index in sorted(new_lines) for line in new_lines[index]
+            )
+            staged_merged = staged / '直播逐字稿.md'
+            staged_merged.write_text(merged_content, encoding='utf-8')
+            for target in targets:
+                if target.is_file():
+                    shutil.copy2(target, backup / target.name)
+            try:
+                staged_merged.replace(self.transcript_path)
+                for index in transcribed:
+                    transcript_path, _ = self._segment_transcript_document(
+                        index, ''.join(transcribed[index]), final=final_flags[index],
+                    )
+                    (staged / transcript_path.name).replace(transcript_path)
+            except Exception:
+                for target in targets:
+                    saved = backup / target.name
+                    if saved.is_file():
+                        saved.replace(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                raise
+            self.segment_lines = new_lines
+            with self.segment_lock:
+                for index, final in final_flags.items():
+                    if final:
+                        self.final_segments.add(index)
+                    else:
+                        self.final_segments.discard(index)
+            failures = getattr(self, 'transcription_window_failures', set())
+            failures.difference_update(transcribed)
+            self.transcription_window_failures = failures
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+    def _retranscribe_recorded_from(self, first_segment: int) -> None:
+        """Rebuild transcript and segment files from an explicit recorded-audio position."""
+        try:
+            sources = self._finalized_recorded_audio_sources()
+            if not sources:
+                raise FileNotFoundError('未找到本地录制文件')
+            recorded_seconds = sources[-1][1] + sources[-1][2]
+            block_seconds = self.segment_seconds or 600
+            last_segment = int((recorded_seconds - 0.001) // block_seconds)
+            first_segment = max(0, first_segment)
+            _ensure_pyav_open_compat()
+            from opencc import OpenCC
+
+            model = load_whisper_model(
+                self.refine_model_name or self.model_name,
+                device='auto',
+                compute_type='int8',
+            )
+            simplify = OpenCC('t2s')
+            self.pending_segment_notification = None
+            transcribed = {}
+            final_flags = {}
+            for index in range(first_segment, last_segment + 1):
+                transcribed[index] = self._transcribe_recorded_segment(
+                    model, simplify, sources, index, block_seconds, recorded_seconds,
+                )
+                if self.segment_seconds:
+                    end = min(recorded_seconds, (index + 1) * block_seconds)
+                    final_flags[index] = end < (index + 1) * block_seconds - 1
+                else:
+                    final_flags[index] = True
+            self._commit_retranscribed_segments(transcribed, final_flags)
+            self.captured_audio_seconds = recorded_seconds
+            self.recording_coverage_ok = True
+        except Exception as exc:
+            self.recording_coverage_ok = False
+            self.errors.append(f'录制文件强制重转写失败：{exc}')
+            logger.exception('直播录制文件强制重转写失败（{}）', self.anchor_name)
+        finally:
+            if self.errors:
+                self._save_transcription_errors()
+
     def _recover_recorded_audio(self) -> None:
         """At stop, backfill segments lost when the separate live audio connection ended early."""
         try:
@@ -2457,62 +2815,37 @@ class LiveTranscriber:
             for index in range(first_segment, int((recorded_seconds - 0.001) // block_seconds) + 1):
                 start = index * block_seconds
                 end = min(recorded_seconds, start + block_seconds)
-                lines = []
-                for source, source_start, duration in sources:
-                    overlap_start = max(start, source_start)
-                    overlap_end = min(end, source_start + duration)
-                    if overlap_end - overlap_start < 0.05:
-                        continue
-                    with tempfile.TemporaryDirectory(prefix='live-asr-') as tmp:
-                        audio_path = Path(tmp) / 'audio.wav'
-                        transcription_path = audio_path
-                        subprocess.run(
-                            ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-                             '-ss', str(overlap_start - source_start), '-i', str(source),
-                             '-t', str(overlap_end - overlap_start), '-vn', '-ac', '1',
-                             '-ar', str(self.sample_rate), str(audio_path)],
-                            capture_output=True, timeout=max(120, int(overlap_end - overlap_start) * 2), check=True,
-                        )
-                        try:
-                            failed_before = self.speech_separator.failed if self.speech_separator else False
-                            transcription_path = (self.speech_separator.process_file(audio_path)
-                                                  if self.speech_separator else audio_path)
-                            if (self.speech_separator and not failed_before
-                                    and self.speech_separator.failed):
-                                self.errors.append('语音/歌曲分离失败；录制文件补转写回退原始音频')
-                            segments, _ = model.transcribe(
-                                str(transcription_path), language=self.language, vad_filter=True,
-                                condition_on_previous_text=True, beam_size=5,
-                                hotwords=', '.join(self.hotwords) or None,
-                            )
-                            lines.extend(self._make_transcript_line(
-                                overlap_start + float(part.start), overlap_start + float(part.end),
-                                simplify.convert(part.text.strip()),
-                            ) for part in segments if part.text.strip())
-                        finally:
-                            if transcription_path != audio_path:
-                                transcription_path.unlink(missing_ok=True)
+                lines = self._transcribe_recorded_segment(
+                    model, simplify, sources, index, block_seconds, recorded_seconds,
+                )
                 logger.info('录制文件补转写完成（{}，第 {} 段，{} 条）', self.anchor_name, index + 1, len(lines))
                 if not self.segment_seconds:
                     full_recording_lines.extend(lines)
                     continue
                 self._replace_transcript_segment(index, lines)
+                getattr(self, 'transcription_window_failures', set()).discard(index)
                 with self.segment_lock:
                     if end < start + block_seconds - 1:
                         self.final_segments.add(index)
                     else:
                         self.final_segments.discard(index)
-                if lines:
+                complete_recorded_segment = end >= start + block_seconds - 1
+                already_complete = complete_recorded_segment and self._segment_outputs_complete(index)
+                if lines and not already_complete:
                     try:
                         self._summarize_segment(index, ''.join(lines))
                     except Exception as exc:
                         self.segment_summary_failed = True
                         self.errors.append(f'第 {index + 1} 段总结失败：{exc}')
                         logger.exception('录制音频补转写后分段总结失败（{}，第 {} 段）', self.anchor_name, index + 1)
+                elif already_complete:
+                    logger.info('录制音频补转写已完成，跳过已推送的完整分段总结（{}，第 {} 段）',
+                                self.anchor_name, index + 1)
             if not self.segment_seconds:
                 self._replace_transcript_segment(0, full_recording_lines)
+                getattr(self, 'transcription_window_failures', set()).discard(0)
                 self.final_segments.add(0)
-                if full_recording_lines:
+                if full_recording_lines and not self._segment_outputs_complete(0):
                     self._summarize_segment(0, ''.join(full_recording_lines))
             self.recording_coverage_ok = True
             self.errors.append(f'实时音频在 {_format_timestamp(self.captured_audio_seconds)} 中断；'

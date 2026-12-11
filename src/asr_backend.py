@@ -4,12 +4,48 @@ from __future__ import annotations
 
 import platform
 import threading
+from dataclasses import dataclass
 from importlib.util import find_spec
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 
 _MLX_DECODE_LOCK = threading.RLock()
+_VAD_DECODE_LOCK = threading.Lock()
+_VAD_SAMPLE_RATE = 16_000
+
+
+@dataclass(frozen=True)
+class VadSettings:
+    threshold: float = 0.5
+    min_speech_duration_ms: int = 250
+    max_speech_duration_s: float = 30.0
+    min_silence_duration_ms: int = 1_000
+    speech_pad_ms: int = 200
+
+
+_VAD_SETTINGS = VadSettings()
+
+
+def configure_vad_settings(**values: float | int) -> None:
+    global _VAD_SETTINGS
+    defaults = _VAD_SETTINGS
+    _VAD_SETTINGS = VadSettings(
+        threshold=min(0.95, max(0.05, float(values.get("threshold", defaults.threshold)))),
+        min_speech_duration_ms=max(
+            0, int(values.get("min_speech_duration_ms", defaults.min_speech_duration_ms)),
+        ),
+        max_speech_duration_s=max(
+            5.0, float(values.get("max_speech_duration_s", defaults.max_speech_duration_s)),
+        ),
+        min_silence_duration_ms=max(
+            100, int(values.get("min_silence_duration_ms", defaults.min_silence_duration_ms)),
+        ),
+        speech_pad_ms=max(0, int(values.get("speech_pad_ms", defaults.speech_pad_ms))),
+    )
+
+
 _MLX_MODELS = {
     "tiny": "mlx-community/whisper-tiny",
     "base": "mlx-community/whisper-base",
@@ -56,8 +92,65 @@ class MLXWhisperModel:
         self.model_name = model_name
         self.model_repo = _MLX_MODELS.get(model_name, model_name)
 
+    @staticmethod
+    def _speech_regions(audio: Any) -> tuple[Any, list[dict[str, int]]]:
+        """Decode audio and return real speech regions for the MLX backend."""
+        try:
+            import numpy as np
+            from faster_whisper.audio import decode_audio
+            from faster_whisper.vad import VadOptions, get_speech_timestamps
+        except ImportError as exc:
+            raise RuntimeError("MLX VAD 依赖不可用，拒绝无 VAD 转写") from exc
+
+        if isinstance(audio, (str, Path)):
+            try:
+                waveform = decode_audio(str(audio), sampling_rate=_VAD_SAMPLE_RATE)
+            except Exception as exc:
+                raise RuntimeError(f"MLX VAD 音频解码失败：{exc}") from exc
+        elif isinstance(audio, np.ndarray):
+            waveform = np.asarray(audio, dtype=np.float32)
+        else:
+            raise TypeError(f"MLX VAD 不支持该音频类型：{type(audio).__name__}")
+        if waveform.ndim != 1 or not waveform.size:
+            return waveform, []
+
+        settings = _VAD_SETTINGS
+        options = VadOptions(
+            threshold=settings.threshold,
+            min_speech_duration_ms=settings.min_speech_duration_ms,
+            max_speech_duration_s=settings.max_speech_duration_s,
+            min_silence_duration_ms=settings.min_silence_duration_ms,
+            speech_pad_ms=settings.speech_pad_ms,
+        )
+        try:
+            with _VAD_DECODE_LOCK:
+                regions = get_speech_timestamps(
+                    waveform, vad_options=options, sampling_rate=_VAD_SAMPLE_RATE,
+                )
+        except Exception as exc:
+            raise RuntimeError(f"MLX VAD 推理失败：{exc}") from exc
+        return waveform, regions
+
+    def _decode_segments(self, result: dict[str, Any], offset: float = 0.0) -> list[SimpleNamespace]:
+        segments = []
+        for segment in result.get("segments", []):
+            decoded = SimpleNamespace(
+                start=offset + float(segment.get("start", 0.0)),
+                end=offset + float(segment.get("end", 0.0)),
+                text=str(segment.get("text", "")),
+            )
+            for name in ("avg_logprob", "no_speech_prob", "compression_ratio"):
+                value = segment.get(name)
+                try:
+                    decoded_value = float(value) if value is not None else None
+                except (TypeError, ValueError):
+                    decoded_value = None
+                setattr(decoded, name, decoded_value)
+            segments.append(decoded)
+        return segments
+
     def transcribe(self, audio: Any, **options: Any) -> tuple[list[SimpleNamespace], dict[str, Any]]:
-        options.pop("vad_filter", None)  # mlx-whisper uses Whisper's no-speech detection.
+        vad_filter = bool(options.pop("vad_filter", False))
         # mlx-whisper's DecodingOptions rejects every non-None beam_size. Set it
         # explicitly so caller defaults cannot enable the unimplemented beam search.
         options["beam_size"] = None
@@ -66,6 +159,31 @@ class MLXWhisperModel:
             options["initial_prompt"] = hotwords
         options.pop("compute_type", None)
 
+        if vad_filter:
+            waveform, regions = self._speech_regions(audio)
+            if not regions:
+                return [], {"language": None}
+            segments = []
+            language = None
+            for region in regions:
+                start = max(0, int(region["start"]))
+                end = min(len(waveform), int(region["end"]))
+                if end <= start:
+                    continue
+                with _MLX_DECODE_LOCK:
+                    result = self._mlx_whisper.transcribe(
+                        waveform[start:end],
+                        path_or_hf_repo=self.model_repo,
+                        verbose=None,
+                        **options,
+                    )
+                segments.extend(self._decode_segments(
+                    result, start / _VAD_SAMPLE_RATE))
+                language = result.get("language") or language
+                if language and not options.get("language"):
+                    options["language"] = language
+            return segments, {"language": language}
+
         with _MLX_DECODE_LOCK:
             result = self._mlx_whisper.transcribe(
                 audio,
@@ -73,15 +191,7 @@ class MLXWhisperModel:
                 verbose=None,
                 **options,
             )
-        segments = [
-            SimpleNamespace(
-                start=float(segment.get("start", 0.0)),
-                end=float(segment.get("end", 0.0)),
-                text=str(segment.get("text", "")),
-            )
-            for segment in result.get("segments", [])
-        ]
-        return segments, {"language": result.get("language")}
+        return self._decode_segments(result), {"language": result.get("language")}
 
 
 def load_whisper_model(model_name: str, *, device: str = "auto", compute_type: str = "int8") -> Any:

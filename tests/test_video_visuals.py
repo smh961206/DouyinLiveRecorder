@@ -159,8 +159,17 @@ def test_bilibili_part_summary_receives_visual_ocr(tmp_path, monkeypatch):
             pass
 
         def json(self):
+            summary = (
+                '# 图表\n\n'
+                '## 一分钟速览\n- 提到创业板指\n'
+                '## 关键数据卡片\n| 指标 | 数值 |\n|---|---|\n| 创业板指 | 待核对 |\n'
+                '## 观点变化追踪\n暂无可比的上期总结。\n'
+                '## 重点片段\n- 提到创业板指【逐字稿 P1 00:00:00】【逐字稿 P1 00:00:02】\n'
+                '## 疑问与待验证清单\n暂无。\n'
+                '## 字幕专有名词校对记录\n未发现。'
+            )
             return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({
-                'summary_md': '提到创业板指',
+                'summary_md': summary,
                 'mindmap': {'title': '图表', 'branches': [{'name': '创业板指'}]},
             }, ensure_ascii=False)}}]}
 
@@ -172,9 +181,11 @@ def test_bilibili_part_summary_receives_visual_ocr(tmp_path, monkeypatch):
         hotwords=[], api_key='test', api_base_url='https://example.invalid',
         api_model='test', transcripts_ready=True, parts_only=True,
     )
-    prompt = sent[0]['messages'][1]['content']
-    assert '<video_frames>' in prompt and '图表：创业板指' in prompt
-    assert '看这个页面' in prompt
+    prompts = [request['messages'][1]['content'] for request in sent
+               if isinstance(request['messages'][1]['content'], str)]
+    summary_prompt = next(prompt for prompt in prompts if '<video_frames>' in prompt)
+    assert '图表：创业板指' in summary_prompt
+    assert '看这个页面' in summary_prompt
 
 
 def test_long_video_keeps_all_windows_and_prompt_covers_last_one(tmp_path, monkeypatch):

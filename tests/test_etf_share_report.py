@@ -46,8 +46,15 @@ def test_szse_shares_and_quote_require_exact_day():
         pass
 
 
-def test_report_image_math_and_delivery_retry(tmp_path: Path):
+def test_report_image_math_and_delivery_retry(tmp_path: Path, monkeypatch):
     assert len(CODES) == 22 and len(FUNDS) == 8
+    from src.live_transcription import LiveTranscriber
+
+    def render_image(markdown_path: Path, errors: list[str]) -> None:
+        assert markdown_path.is_file()
+        Image.new('RGB', (1350, 2710), 'white').save(markdown_path.with_suffix('.png'))
+
+    monkeypatch.setattr(LiveTranscriber, '_write_markdown_image', staticmethod(render_image))
     day, previous_day = dt.date(2026, 12, 4), dt.date(2026, 12, 3)
     current = {code: Decimal('20000') for code in CODES}
     previous = {code: Decimal('10000') for code in CODES}
@@ -170,6 +177,96 @@ def test_evening_publish_then_morning_correction(tmp_path):
     assert initial_image.read_bytes() == initial_bytes
     assert (tmp_path / '2026-12-04-correction.png').is_file()
     assert not monitor.run_once(morning.date(), now=morning)
+
+
+def test_morning_review_without_changes_is_pushed_once(tmp_path):
+    day = dt.date(2026, 12, 4)
+    current = {code: Decimal('20000') for code in CODES}
+    previous = {code: Decimal('10000') for code in CODES}
+
+    class Source:
+        calls = 0
+
+        def latest_pair(self, today):
+            self.calls += 1
+            return day, day - dt.timedelta(days=1), current, previous
+
+        def close(self, code, day):
+            return Decimal('2')
+
+    class Publisher:
+        enabled = True
+        channel_name = '微信'
+
+        def __init__(self):
+            self.messages = []
+
+        def enqueue(self, title, text, images):
+            self.messages.append(text)
+            return True
+
+    source, publisher = Source(), Publisher()
+    monitor = ETFShareMonitor([publisher], tmp_path, source=source)
+    evening = dt.datetime(2026, 12, 4, 23, 30, tzinfo=TZ)
+    morning = dt.datetime(2026, 12, 5, 8, 50, tzinfo=TZ)
+
+    assert monitor.run_once(evening.date(), now=evening)
+    assert monitor.run_once(morning.date(), now=morning)
+
+    assert len(publisher.messages) == 2
+    assert '晚间初值·次晨复核' in publisher.messages[0]
+    assert '次晨复核·无修订' in publisher.messages[1]
+    assert (tmp_path / '2026-12-04-final.png').is_file()
+    state = json.loads((tmp_path / 'delivery.json').read_text())
+    assert state['preliminary'] is False
+    assert state['review'] == 'unchanged'
+    assert state['checked_on'] == '2026-12-05'
+    assert not monitor.run_once(morning.date(), now=morning)
+    assert source.calls == 2
+
+
+def test_legacy_reviewed_state_without_morning_push_is_recovered(tmp_path):
+    day = dt.date(2026, 12, 4)
+    current = {code: Decimal('20000') for code in CODES}
+    previous = {code: Decimal('10000') for code in CODES}
+
+    class Source:
+        def latest_pair(self, today):
+            return day, day - dt.timedelta(days=1), current, previous
+
+        def close(self, code, day):
+            return Decimal('2')
+
+    class Publisher:
+        enabled = True
+        channel_name = '微信'
+
+        def __init__(self):
+            self.messages = []
+
+        def enqueue(self, title, text, images):
+            self.messages.append(text)
+            return True
+
+    publisher = Publisher()
+    monitor = ETFShareMonitor([publisher], tmp_path, source=Source())
+    evening = dt.datetime(2026, 12, 4, 23, 30, tzinfo=TZ)
+    morning = dt.datetime(2026, 12, 5, 14, tzinfo=TZ)
+    assert monitor.run_once(evening.date(), now=evening)
+    state_path = tmp_path / 'delivery.json'
+    legacy = json.loads(state_path.read_text())
+    legacy['preliminary'] = False
+    legacy['checked_on'] = '2026-12-05'
+    legacy.pop('review', None)
+    state_path.write_text(json.dumps(legacy), encoding='utf-8')
+
+    assert monitor.run_once(morning.date(), now=morning)
+
+    assert len(publisher.messages) == 2
+    assert '次晨复核·无修订' in publisher.messages[1]
+    recovered = json.loads(state_path.read_text())
+    assert recovered['review'] == 'unchanged'
+    assert recovered['checked_on'] == '2026-12-05'
 
 
 def test_queued_wechat_status_is_not_mistaken_for_delivery(tmp_path):

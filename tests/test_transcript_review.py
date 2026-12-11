@@ -174,7 +174,9 @@ def test_retry_resumes_after_completed_batch_and_records_failed_range(tmp_path, 
     assert '一会儿再说。' in first_run
     ledger = (tmp_path / '校对稿_修改记录.md').read_text()
     assert '已完成 1/2 批' in ledger
-    assert '00:00:05.000–00:00:08.000（ConnectError）' in ledger
+    assert '第 2/2 批' in ledger
+    assert '00:00:05.000–00:00:08.000（校对接口网络连接失败）' in ledger
+    assert '续跑点：第 2/2 批' in ledger
     assert output.with_suffix('.review-progress.json').is_file()
     assert '一会儿再说。' in review_transcript(source, **arguments)
     assert calls == [1, 2, 2]
@@ -197,4 +199,21 @@ def test_review_total_budget_stops_before_next_batch(tmp_path, monkeypatch):
     output = tmp_path / '校对稿.md'
     review_transcript(source, api_key='test', base_url='https://example.invalid',
                       model='test', output=output)
-    assert '总耗时预算已用完' in (tmp_path / '校对稿_修改记录.md').read_text()
+    ledger = (tmp_path / '校对稿_修改记录.md').read_text()
+    assert '总耗时预算已用完' in ledger
+    assert '续跑点：第 2/2 批' in ledger
+
+
+def test_review_http_failure_reports_status_without_response_body(tmp_path, monkeypatch):
+    def post(*args, **kwargs):
+        request = httpx.Request('POST', args[0])
+        return httpx.Response(503, json={'error': 'upstream detail'},
+                              request=request)
+
+    monkeypatch.setattr('src.transcript_review.httpx.post', post)
+    output = tmp_path / '校对稿.md'
+    review_transcript(SOURCE, api_key='test', base_url='https://example.invalid',
+                      model='test', output=output)
+    ledger = (tmp_path / '校对稿_修改记录.md').read_text()
+    assert '校对接口返回 HTTP 503' in ledger
+    assert 'upstream detail' not in ledger
